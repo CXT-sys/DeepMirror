@@ -1,0 +1,18 @@
+# Runtime dependencies.
+# Versions are pinned to ranges that are known to resolve together (see README
+# "验证范围" for the exact environment used during development).
+fastapi>=0.115,<1
+uvicorn[standard]>=0.30,<1
+pydantic>=2.9,<3
+pydantic-settings>=2.5,<3
+asyncpg>=0.30,<1
+openai>=1.60,<3
+langgraph>=1.0,<1.1
+langgraph-checkpoint-postgres>=3.0,<3.1
+psycopg[binary,pool]>=3.2,<4
+qdrant-client[fastembed]>=1.12,<2
+fastembed>=0.7,<1
+httpx>=0.27,<1
+trafilatura>=2.0,<2.1
+lxml>=5.3,<6
+tiktoken>=0.8,<1

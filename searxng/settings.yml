@@ -1,0 +1,13 @@
+use_default_settings: true
+
+server:
+  # The container entrypoint may override this with SEARXNG_SECRET.
+  secret_key: "replace-this-secret-in-your-deployment"
+  limiter: false
+  image_proxy: true
+
+search:
+  safe_search: 0
+  formats:
+    - html
+    - json
