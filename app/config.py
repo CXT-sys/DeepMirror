@@ -44,17 +44,49 @@ class Settings(BaseSettings):
     deepseek_api_key: str = ""
     deepseek_base_url: str = "https://api.deepseek.com"
     deepseek_model: str = "deepseek-flash"
+    # Protocol used for chat answers: ``messages`` (Anthropic-compatible, the
+    # native DeepSeek chatbot protocol), ``responses`` or ``chat``.
+    deepseek_protocol: str = "messages"
     test_api_key: str = ""
     test_base_url: str = "https://api.siliconflow.cn/v1"
+
+    # --- Thinking / native chatbot extensions ----------------------------
+    thinking_mode: bool = False
+    reasoning_effort: str = "high"  # low | high | max (aliases accepted)
+    native_web_search: bool = True
+    native_read_url: bool = True
+    safety_check_level: str = "high"  # low | high
+    conversation_title_enabled: bool = True
+    # native: DeepSeek server tools; custom: our LangGraph research pipeline.
+    # ``auto`` lets the request decide (the UI sends an explicit mode).
+    search_mode: str = "custom"
 
     # --- Relational / vector stores --------------------------------------
     database_url: str = "postgresql://agent:agent@localhost:5432/agent"
     qdrant_url: str = "http://localhost:6333"
     qdrant_collection: str = "memories"
     qdrant_local_path: str = ""  # set to ":memory:" for in-process tests
-    embedding_model: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
-    embedding_dimensions: int = 384
+
+    # --- Embedding (cloud by default; never download a model implicitly) --
+    # ``siliconflow`` / ``openai_compatible`` use POST {base}/embeddings.
+    # ``local`` is opt-in only and requires an explicitly cached FastEmbed model.
+    embedding_provider: str = "siliconflow"
+    embedding_base_url: str = ""
+    embedding_api_key: str = ""
+    embedding_model: str = "BAAI/bge-m3"
+    embedding_dimensions: int = 1024
+    embedding_batch_size: int = 32
+    embedding_timeout_seconds: float = 15.0
+    embedding_send_dimensions: bool = False
     fastembed_cache_path: str = "/app/models"
+
+    # --- BGE reranker (cloud API, optional but enabled by default) -------
+    reranker_enabled: bool = True
+    reranker_base_url: str = ""
+    reranker_api_key: str = ""
+    reranker_model: str = "BAAI/bge-reranker-v2-m3"
+    reranker_top_n: int = 30
+    reranker_timeout_seconds: float = 20.0
 
     # --- Optional services ------------------------------------------------
     redis_url: str = "redis://localhost:6379/0"
@@ -70,6 +102,14 @@ class Settings(BaseSettings):
     # Verify the real context window with GET {base_url}/models before deploying.
     model_context_tokens: int = 128_000
     model_output_tokens: int = 4_096
+    # Read context_window/max_output_tokens from GET /models at startup.
+    model_context_auto: bool = True
+    model_profile_cache_seconds: int = 3_600
+    # Conservative multiplier applied to the portable tokenizer.
+    token_estimation_multiplier: float = 1.2
+    # Learn actual_prompt_tokens / estimated_tokens from real calls.
+    token_calibration_enabled: bool = True
+    token_calibration_alpha: float = 0.2
     # Fraction of the usable window that triggers automatic compaction (P2).
     context_soft_limit_ratio: float = 0.72
     # The request still succeeds between soft and hard limit, but is reported as
@@ -91,12 +131,26 @@ class Settings(BaseSettings):
     max_memory_items: int = 8
     # Never spend more than this many tokens on injected long-term memory.
     memory_inject_token_budget: int = 1_200
+    # Multimodal input gets its own budget instead of competing with text.
+    multimodal_image_tokens: int = 1_200
+    multimodal_token_budget: int = 6_000
+    max_images_per_request: int = 20
+    # A single tool result is truncated to this budget before summarization.
+    tool_result_max_tokens: int = 800
+    # A finished compression run older than this is treated as stale.
+    compression_stale_minutes: int = 30
+    # Periodically rebuild a summary from raw messages (0 disables).
+    compression_recalibrate_after_days: int = 7
 
     # --- Memory system ----------------------------------------------------
     memory_min_confidence: float = 0.55
+    memory_min_quality: float = 0.35
     memory_max_candidates: int = 6
     memory_search_candidates: int = 30
     memory_min_score: float = 0.2
+    # Long-term memory retrieval must never make a chat wait for a slow
+    # embedding provider; fall back to keyword/empty context instead.
+    memory_retrieval_timeout_seconds: float = 8.0
     memory_dedupe_similarity: float = 0.92
     memory_supersede_similarity: float = 0.86
     memory_keyword_limit: int = 10
@@ -121,11 +175,29 @@ class Settings(BaseSettings):
     model_input_price_per_million: float = 0.0
     model_output_price_per_million: float = 0.0
 
+    # --- Official chat-demo / browser API --------------------------------
+    # Comma-separated origins; empty means same-origin only.
+    cors_origins: str = ""
+    # Resumable SSE events are pruned after this many seconds.
+    stream_retention_seconds: int = 86_400
+    stream_max_events: int = 4_000
+    # Reject oversized browser session snapshots (JSON bytes).
+    ui_session_max_bytes: int = 8_000_000
+    # Upstream timeout for the Messages proxy (thinking + deep search can be slow).
+    deepseek_stream_timeout_seconds: float = 600.0
+    deepseek_request_timeout_seconds: float = 180.0
+
     # ------------------------------------------------------------------
     # Validators
     # ------------------------------------------------------------------
     @field_validator(
-        "deepseek_base_url", "test_base_url", "searxng_url", "qdrant_url", mode="before"
+        "deepseek_base_url",
+        "test_base_url",
+        "searxng_url",
+        "qdrant_url",
+        "embedding_base_url",
+        "reranker_base_url",
+        mode="before",
     )
     @classmethod
     def _strip_trailing_slash(cls, value: object) -> object:
@@ -147,6 +219,54 @@ class Settings(BaseSettings):
         if not 0 <= value <= 1:
             raise ValueError("ratio/value must be between 0 and 1")
         return value
+
+    @field_validator("embedding_provider")
+    @classmethod
+    def _known_embedding_provider(cls, value: str) -> str:
+        normalized = (value or "siliconflow").strip().lower()
+        if normalized not in {"siliconflow", "openai", "openai_compatible", "local"}:
+            raise ValueError("embedding_provider must be siliconflow, openai_compatible or local")
+        return normalized
+
+    @field_validator("deepseek_protocol")
+    @classmethod
+    def _known_protocol(cls, value: str) -> str:
+        normalized = (value or "messages").strip().lower()
+        if normalized not in {"messages", "responses", "chat"}:
+            raise ValueError("deepseek_protocol must be messages, responses or chat")
+        return normalized
+
+    @field_validator("search_mode")
+    @classmethod
+    def _known_search_mode(cls, value: str) -> str:
+        normalized = (value or "custom").strip().lower()
+        if normalized not in {"native", "custom", "auto"}:
+            raise ValueError("search_mode must be native, custom or auto")
+        return normalized
+
+    @field_validator("reasoning_effort")
+    @classmethod
+    def _known_effort(cls, value: str) -> str:
+        normalized = (value or "high").strip().lower()
+        aliases = {
+            "minimal": "low",
+            "medium": "high",
+            "xhigh": "high",
+            "ultra": "max",
+            "none": "none",
+        }
+        normalized = aliases.get(normalized, normalized)
+        if normalized not in {"none", "low", "high", "max"}:
+            raise ValueError("reasoning_effort must be none, low, high or max")
+        return normalized
+
+    @field_validator("safety_check_level")
+    @classmethod
+    def _known_safety_level(cls, value: str) -> str:
+        normalized = (value or "high").strip().lower()
+        if normalized not in {"low", "high"}:
+            raise ValueError("safety_check_level must be low or high")
+        return normalized
 
     @model_validator(mode="after")
     def _check_budget_ordering(self) -> "Settings":
@@ -191,6 +311,45 @@ class Settings(BaseSettings):
     @property
     def llm_provider_name(self) -> str:
         return "siliconflow-test" if self.uses_test_provider else "deepseek"
+
+    @property
+    def effective_embedding_base_url(self) -> str:
+        """Cloud embedding endpoint.
+
+        Defaults to the SiliconFlow test provider because the DeepSeek chat API
+        does not expose an embeddings endpoint. An explicit EMBEDDING_BASE_URL
+        always wins.
+        """
+        if self.embedding_base_url:
+            return self.embedding_base_url
+        if self.embedding_provider in {"siliconflow", "openai", "openai_compatible"}:
+            if self.test_base_url:
+                return self.test_base_url
+        return self.llm_base_url
+
+    @property
+    def effective_embedding_api_key(self) -> str:
+        if self.embedding_api_key:
+            return self.embedding_api_key.strip()
+        if self.test_api_key:
+            return self.test_api_key.strip()
+        return self.llm_api_key
+
+    @property
+    def effective_reranker_base_url(self) -> str:
+        if self.reranker_base_url:
+            return self.reranker_base_url
+        return self.effective_embedding_base_url
+
+    @property
+    def effective_reranker_api_key(self) -> str:
+        if self.reranker_api_key:
+            return self.reranker_api_key.strip()
+        return self.effective_embedding_api_key
+
+    @property
+    def cors_origin_list(self) -> list[str]:
+        return [item.strip() for item in self.cors_origins.split(",") if item.strip()]
 
     @property
     def safety_buffer_tokens(self) -> int:
@@ -244,6 +403,10 @@ class Settings(BaseSettings):
             "input_budget": self.input_token_budget,
             "compress_trigger_tokens": self.compress_trigger_tokens,
             "embedding_model": self.embedding_model,
+            "embedding_provider": self.embedding_provider,
+            "embedding_dimensions": self.embedding_dimensions,
+            "reranker_enabled": self.reranker_enabled,
+            "search_mode": self.search_mode,
             "qdrant_collection": self.qdrant_collection,
             "search_enabled": bool(self.searxng_url),
         }

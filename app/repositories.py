@@ -172,6 +172,53 @@ class MessageRepository:
             row = await conn.fetchrow("SELECT * FROM messages WHERE id=$1", message_id)
         return _decode(row)
 
+    async def upsert_client(
+        self,
+        conversation_id: UUID,
+        client_id: str,
+        role: str,
+        content: str,
+        *,
+        token_estimate: int = 0,
+        metadata: dict[str, Any] | None = None,
+        status: str = "done",
+        parent_client_id: str | None = None,
+        selected_child_id: str | None = None,
+        created_at: Any | None = None,
+    ) -> int:
+        """Idempotent mirror of a browser message keyed by its UUID."""
+        async with self.pool.acquire() as conn:
+            return int(
+                await conn.fetchval(
+                    """INSERT INTO messages
+                       (conversation_id, role, content, token_estimate, metadata, status,
+                        client_id, client_parent_id, selected_child_id, created_at, updated_at)
+                       VALUES($1,$2,$3,$4,$5::jsonb,$6,$7,$8,$9,
+                              COALESCE($10::timestamptz, NOW()), NOW())
+                       ON CONFLICT (conversation_id, client_id) WHERE client_id IS NOT NULL
+                       DO UPDATE SET
+                         role=EXCLUDED.role,
+                         content=EXCLUDED.content,
+                         token_estimate=EXCLUDED.token_estimate,
+                         metadata=EXCLUDED.metadata,
+                         status=EXCLUDED.status,
+                         client_parent_id=EXCLUDED.client_parent_id,
+                         selected_child_id=EXCLUDED.selected_child_id,
+                         updated_at=NOW()
+                       RETURNING id""",
+                    conversation_id,
+                    role,
+                    content,
+                    token_estimate,
+                    json.dumps(metadata or {}, ensure_ascii=False, default=str),
+                    status,
+                    client_id,
+                    parent_client_id,
+                    selected_child_id,
+                    created_at,
+                )
+            )
+
     async def recent(self, conversation_id: UUID, limit: int = 10) -> list[dict[str, Any]]:
         """Most recent messages, returned oldest-first (good for prompts)."""
         async with self.pool.acquire() as conn:
@@ -288,6 +335,10 @@ class SummaryRepository:
         input_tokens: int | None = None,
         output_tokens: int | None = None,
         compression_run_id: UUID | None = None,
+        actual_input_tokens: int | None = None,
+        estimated_input_tokens: int | None = None,
+        compression_status: str = "complete",
+        covered_turn_count: int = 0,
     ) -> UUID:
         async with self.pool.acquire() as conn:
             async with conn.transaction():
@@ -308,8 +359,11 @@ class SummaryRepository:
                     """INSERT INTO conversation_summaries
                        (conversation_id, level, version, content, covers_from_message_id,
                         covers_to_message_id, parent_summary_ids, token_estimate, structured,
-                        source_message_ids, model, input_tokens, output_tokens, compression_run_id)
-                       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10::bigint[],$11,$12,$13,$14)
+                        source_message_ids, model, input_tokens, output_tokens, compression_run_id,
+                        actual_input_tokens, estimated_input_tokens, compression_status,
+                        covered_turn_count)
+                       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10::bigint[],$11,$12,$13,$14,
+                              $15,$16,$17,$18)
                        RETURNING id""",
                     conversation_id,
                     level,
@@ -325,6 +379,10 @@ class SummaryRepository:
                     input_tokens,
                     output_tokens,
                     compression_run_id,
+                    actual_input_tokens,
+                    estimated_input_tokens,
+                    compression_status,
+                    covered_turn_count,
                 )
         return summary_id
 
@@ -364,12 +422,116 @@ class SummaryRepository:
                        WHERE conversation_id=$1 AND is_active=TRUE""",
                     conversation_id,
                 )
+                # Explicit re-calibration is a new compression epoch: old
+                # completed chunk keys must not suppress the rebuild.
+                await conn.execute(
+                    "DELETE FROM compression_runs WHERE conversation_id=$1",
+                    conversation_id,
+                )
         return _affected(messages_result), _affected(summaries_result)
 
 
-class ProjectRepository:
+class CompressionRunRepository:
+    """Idempotent bookkeeping for L1/L2 compression chunks."""
+
     def __init__(self, pool: asyncpg.Pool) -> None:
         self.pool = pool
+
+    async def begin(
+        self,
+        conversation_id: UUID,
+        *,
+        idempotency_key: str,
+        level: int = 1,
+        chunk_index: int = 0,
+        from_message_id: int | None = None,
+        to_message_id: int | None = None,
+    ) -> tuple[UUID, bool]:
+        """Return ``(run_id, already_completed)``.
+
+        A completed key is never executed again. A failed/interrupted key is
+        retried and its attempts counter increases.
+        """
+        async with self.pool.acquire() as conn:
+            existing = await conn.fetchrow(
+                """SELECT id, status FROM compression_runs
+                   WHERE conversation_id=$1 AND idempotency_key=$2""",
+                conversation_id,
+                idempotency_key,
+            )
+            if existing and existing["status"] == "completed":
+                return UUID(str(existing["id"])), True
+            if existing:
+                await conn.execute(
+                    """UPDATE compression_runs
+                       SET status='running', attempts=attempts+1, error=NULL,
+                           started_at=NOW(), updated_at=NOW()
+                       WHERE id=$1""",
+                    existing["id"],
+                )
+                return UUID(str(existing["id"])), False
+            run_id = await conn.fetchval(
+                """INSERT INTO compression_runs
+                   (conversation_id, status, level, chunk_index, from_message_id,
+                    to_message_id, idempotency_key)
+                   VALUES($1,'running',$2,$3,$4,$5,$6)
+                   RETURNING id""",
+                conversation_id,
+                level,
+                chunk_index,
+                from_message_id,
+                to_message_id,
+                idempotency_key,
+            )
+        return UUID(str(run_id)), False
+
+    async def complete(self, run_id: UUID, report: dict[str, Any] | None = None) -> None:
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """UPDATE compression_runs
+                   SET status='completed', report=$2::jsonb, finished_at=NOW(),
+                       updated_at=NOW(), error=NULL
+                   WHERE id=$1""",
+                run_id,
+                json.dumps(report or {}, ensure_ascii=False, default=str),
+            )
+
+    async def fail(self, run_id: UUID, error: str) -> None:
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """UPDATE compression_runs
+                   SET status='failed', error=$2, finished_at=NOW(), updated_at=NOW()
+                   WHERE id=$1""",
+                run_id,
+                error[:2000],
+            )
+
+    async def interrupt_stale(self, conversation_id: UUID, older_minutes: int) -> int:
+        async with self.pool.acquire() as conn:
+            result = await conn.execute(
+                """UPDATE compression_runs
+                   SET status='interrupted', error=COALESCE(error,'stale run'),
+                       finished_at=NOW(), updated_at=NOW()
+                   WHERE conversation_id=$1 AND status='running'
+                     AND updated_at < NOW() - make_interval(mins => $2)""",
+                conversation_id,
+                max(1, older_minutes),
+            )
+        return _affected(result)
+
+    async def latest(self, conversation_id: UUID, limit: int = 20) -> list[dict[str, Any]]:
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                """SELECT * FROM compression_runs WHERE conversation_id=$1
+                   ORDER BY updated_at DESC LIMIT $2""",
+                conversation_id,
+                max(1, min(limit, 100)),
+            )
+        return _decode_many(rows)
+
+
+class ProjectRepository:
+    def __init__(self, pool: asyncpg.Pool) -> None:        self.pool = pool
 
     async def upsert(self, user_id: str, name: str, description: str = "") -> UUID:
         async with self.pool.acquire() as conn:
@@ -417,6 +579,14 @@ class ProjectRepository:
             await conn.execute(
                 "UPDATE projects SET description=$1, updated_at=NOW() WHERE id=$2",
                 description,
+                project_id,
+            )
+
+    async def update_phase(self, project_id: UUID, phase: str) -> None:
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE projects SET phase=$1, updated_at=NOW() WHERE id=$2",
+                (phase or "")[:80],
                 project_id,
             )
 
@@ -562,17 +732,24 @@ class UsageRepository:
         cached_input_tokens: int | None = None,
         latency_ms: int | None = None,
         cost_usd: float | None = None,
+        protocol: str = "",
+        provider_request_id: str | None = None,
+        reasoning_tokens: int | None = None,
         created_at: datetime | None = None,
     ) -> None:
         if not self.enabled:
             return
+        ratio = None
+        if input_tokens is not None and estimated_input_tokens:
+            ratio = float(input_tokens) / float(estimated_input_tokens)
         try:
             async with self.pool.acquire() as conn:
                 await conn.execute(
                     """INSERT INTO model_usage
                        (conversation_id, model, purpose, provider, input_tokens, output_tokens,
-                        estimated_input_tokens, cached_input_tokens, latency_ms, cost_usd, created_at)
-                       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,COALESCE($11, NOW()))""",
+                        estimated_input_tokens, cached_input_tokens, latency_ms, cost_usd,
+                        estimation_ratio, protocol, provider_request_id, reasoning_tokens, created_at)
+                       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,COALESCE($15, NOW()))""",
                     conversation_id,
                     model,
                     purpose,
@@ -583,6 +760,10 @@ class UsageRepository:
                     cached_input_tokens,
                     latency_ms,
                     cost_usd,
+                    ratio,
+                    protocol,
+                    provider_request_id,
+                    reasoning_tokens,
                     created_at,
                 )
         except Exception:  # pragma: no cover - telemetry must never break a chat

@@ -31,6 +31,11 @@ from app.config import Settings  # noqa: E402
 from app.database import run_migrations  # noqa: E402
 
 TABLES = (
+    "stream_events",
+    "stream_runs",
+    "compression_runs",
+    "uploaded_files",
+    "memory_item_versions",
     "memory_events",
     "memory_items",
     "project_events",
@@ -65,6 +70,7 @@ def make_settings(**overrides: Any) -> Settings:
         max_memory_items=4,
         memory_inject_token_budget=300,
         memory_min_score=0.0,
+        memory_min_quality=0.0,
         memory_search_candidates=10,
         memory_dedupe_similarity=0.95,
         memory_supersede_similarity=0.8,

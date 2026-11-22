@@ -425,3 +425,89 @@ def test_structured_summary_tolerates_bad_types() -> None:
     assert summary.project.tech_stack == ["Python,LangGraph"]
     assert summary.decisions == ["只有一个字符串"]
     assert summary.important_facts == ["None", "42", "事实"]
+
+
+@pytest.mark.asyncio
+async def test_manual_compression_is_idempotent_and_keeps_raw_messages(context, pool) -> None:
+    conversation_id = await create_conversation(pool)
+    messages: list[tuple[str, str]] = []
+    for index in range(10):
+        messages.append(("user", f"FACT-{index}: 第 {index} 轮讨论 " + "细节" * 40))
+        messages.append(("assistant", f"回答 {index} " + "说明" * 40))
+    await insert_messages(pool, conversation_id, messages)
+
+    first = await context.manual_compress(conversation_id)
+    assert first["status"] == "completed"
+    assert first["compressed_messages"] > 0
+    assert first["chunks"] >= 1
+    assert first["actual_prompt_tokens"] > 0
+    async with pool.acquire() as conn:
+        summaries_before = await conn.fetchval(
+            "SELECT COUNT(*) FROM conversation_summaries WHERE conversation_id=$1",
+            conversation_id,
+        )
+        raw_before = await conn.fetchval(
+            "SELECT COUNT(*) FROM messages WHERE conversation_id=$1", conversation_id
+        )
+        run_status = await conn.fetchval(
+            "SELECT status FROM compression_runs WHERE conversation_id=$1 ORDER BY started_at DESC LIMIT 1",
+            conversation_id,
+        )
+    assert run_status == "completed"
+    assert raw_before == len(messages)
+
+    # Simulate a crash after the summary was persisted but before messages were
+    # marked: the same chunk must resume, not duplicate the summary.
+    async with pool.acquire() as conn:
+        await conn.execute(
+            "UPDATE messages SET compacted=FALSE WHERE conversation_id=$1", conversation_id
+        )
+    second = await context.manual_compress(conversation_id)
+    assert second["resumed"] is True or second["compressed_messages"] == 0
+    async with pool.acquire() as conn:
+        summaries_after = await conn.fetchval(
+            "SELECT COUNT(*) FROM conversation_summaries WHERE conversation_id=$1",
+            conversation_id,
+        )
+        raw_after = await conn.fetchval(
+            "SELECT COUNT(*) FROM messages WHERE conversation_id=$1", conversation_id
+        )
+    assert summaries_after == summaries_before
+    assert raw_after == raw_before
+
+
+def test_chunk_turns_keeps_tool_round_together_and_truncates_result(context) -> None:
+    rows = [
+        {"id": 1, "role": "user", "content": "查资料"},
+        {
+            "id": 2,
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "call-1", "function": {"name": "search", "arguments": "{}"}}],
+        },
+        {"id": 3, "role": "tool", "content": "x" * 20_000, "tool_call_id": "call-1"},
+    ]
+    chunks = context._chunk_turns([rows])
+    assert len(chunks) == 1
+    assert [row["id"] for row in chunks[0]] == [1, 2, 3]
+    assert chunks[0][2]["metadata"]["tool_result_truncated"] is True
+    assert len(chunks[0][2]["content"]) < 20_000
+
+
+@pytest.mark.asyncio
+async def test_manual_compression_dry_run_does_not_call_llm(context, pool) -> None:
+    conversation_id = await create_conversation(pool)
+    messages: list[tuple[str, str]] = []
+    for index in range(8):
+        messages.append(("user", f"FACT-{index}: 讨论 " + "内容" * 30))
+        messages.append(("assistant", "收到"))
+    await insert_messages(pool, conversation_id, messages)
+    before = len(context.llm.calls_for("context_summary"))
+    report = await context.manual_compress(conversation_id, dry_run=True)
+    assert report["status"] == "dry_run"
+    assert len(context.llm.calls_for("context_summary")) == before
+    async with pool.acquire() as conn:
+        compacted = await conn.fetchval(
+            "SELECT COUNT(*) FROM messages WHERE conversation_id=$1 AND compacted", conversation_id
+        )
+    assert compacted == 0

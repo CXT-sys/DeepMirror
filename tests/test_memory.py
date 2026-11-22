@@ -4,6 +4,7 @@ from uuid import UUID
 
 import pytest
 import pytest_asyncio
+from qdrant_client import models
 
 from app.memory import MemoryCandidate, MemoryInput, MemoryManager
 from tests.conftest import create_conversation, insert_messages, make_settings
@@ -355,3 +356,96 @@ async def test_rebuild_index_from_postgres(memory, pool) -> None:
     assert count == 2
     info = await memory.qdrant.get_collection(memory.collection)
     assert info.points_count == 2
+
+
+@pytest.mark.asyncio
+async def test_extraction_resolves_exact_quote_to_source_message(memory, pool) -> None:
+    conversation_id = await create_conversation(pool)
+    ids = await insert_messages(
+        pool,
+        conversation_id,
+        [
+            ("user", "我住在上海，平时主要用 Python 写后端。"),
+            ("assistant", "了解，你在上海使用 Python。"),
+        ],
+    )
+    source_messages = [
+        {"id": ids[0], "role": "user", "content": "我住在上海，平时主要用 Python 写后端。"},
+        {"id": ids[1], "role": "assistant", "content": "了解，你在上海使用 Python。"},
+    ]
+    memory.llm.queue(
+        "memory_extraction",
+        {
+            "memories": [
+                {
+                    "kind": "fact",
+                    "content": "用户居住在上海并使用 Python 写后端",
+                    "confidence": 0.92,
+                    "importance": 0.8,
+                    "source_quote": "我住在上海",
+                    "source_role": "user",
+                    "event_time": "2026-01-02",
+                }
+            ]
+        },
+    )
+    candidates = await memory.extract_candidates(
+        "我住在上海",
+        "了解",
+        conversation_id=conversation_id,
+        source_messages=source_messages,
+        fallback_source_ids=ids,
+    )
+    assert len(candidates) == 1
+    candidate = candidates[0]
+    assert candidate.source_message_ids == [ids[0]]
+    assert candidate.source_roles == ["user"]
+    assert candidate.source_quotes == ["我住在上海"]
+    assert candidate.quality_score and candidate.quality_score > 0.5
+    result = await memory.apply_candidates(
+        "local", candidates, conversation_id=conversation_id
+    )
+    assert result.created == 1
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow("SELECT * FROM memory_items")
+    assert row["source_message_ids"] == [ids[0]]
+    assert row["source_roles"] == ["user"]
+    assert row["source_quotes"]
+    assert row["event_time"] is not None
+    versions = await memory.version_history("local", UUID(str(row["id"])))
+    assert len(versions) == 1
+
+
+@pytest.mark.asyncio
+async def test_memory_update_creates_version_and_timeline(memory, pool) -> None:
+    created = await memory.create_memory(
+        "local", MemoryInput(kind="project_state", content="项目当前处于设计阶段", project_phase="design")
+    )
+    updated = await memory.update_memory(
+        "local",
+        UUID(str(created["id"])),
+        MemoryInput(kind="project_state", content="项目当前处于实现阶段", project_phase="implementation"),
+    )
+    assert updated is not None
+    versions = await memory.version_history("local", UUID(str(created["id"])))
+    assert len(versions) >= 2
+    assert versions[0]["project_phase"] == "implementation"
+    timeline = await memory.timeline("local", limit=10)
+    assert timeline and timeline[0]["id"] == created["id"]
+
+
+@pytest.mark.asyncio
+async def test_index_health_detects_missing_vector(memory, pool) -> None:
+    created = await memory.create_memory(
+        "local", MemoryInput(kind="fact", content="用于检测索引一致性的记忆内容")
+    )
+    await memory.qdrant.delete(
+        collection_name=memory.collection,
+        points_selector=models.PointIdsList(points=[str(created["id"])]),
+    )
+    health = await memory.index_health("local")
+    assert health["ok"] is False
+    assert health["missing_vectors"] == 1
+    await memory.rebuild_index(recreate=False)
+    health = await memory.index_health("local")
+    assert health["ok"] is True

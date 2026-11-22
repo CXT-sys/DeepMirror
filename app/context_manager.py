@@ -17,12 +17,14 @@ after the summary that covers it has been persisted.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
 import time
 import uuid
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from typing import Any, Sequence
 from uuid import UUID
 
@@ -32,6 +34,7 @@ from app.config import settings
 from app.llm import DeepSeekClient
 from app.memory import MemoryManager
 from app.repositories import (
+    CompressionRunRepository,
     ConversationRepository,
     MessageRepository,
     ProjectRepository,
@@ -66,6 +69,14 @@ class CompressionReport:
     after_tokens: int = 0
     latency_ms: int = 0
     error: str | None = None
+    run_ids: list[str] = field(default_factory=list)
+    chunks: int = 0
+    resumed: bool = False
+    tool_results_compressed: int = 0
+    estimated_prompt_tokens: int = 0
+    actual_prompt_tokens: int = 0
+    token_estimation_ratio: float | None = None
+    status: str = "idle"
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -78,6 +89,14 @@ class CompressionReport:
             "after_tokens": self.after_tokens,
             "latency_ms": self.latency_ms,
             "error": self.error,
+            "run_ids": list(self.run_ids),
+            "chunks": self.chunks,
+            "resumed": self.resumed,
+            "tool_results_compressed": self.tool_results_compressed,
+            "estimated_prompt_tokens": self.estimated_prompt_tokens,
+            "actual_prompt_tokens": self.actual_prompt_tokens,
+            "token_estimation_ratio": self.token_estimation_ratio,
+            "status": self.status,
         }
 
 
@@ -186,7 +205,12 @@ class ContextManager:
         self.summaries = summaries or SummaryRepository(pool)
         self.projects = projects or ProjectRepository(pool)
         self.summarizer = summarizer or SummaryService(llm)
-        self.tokens = counter or TokenCounter()
+        self.compression_runs = CompressionRunRepository(pool)
+        self.tokens = counter or TokenCounter(
+            multiplier=self.config.token_estimation_multiplier,
+            image_tokens=self.config.multimodal_image_tokens,
+            calibration_alpha=self.config.token_calibration_alpha,
+        )
 
     # ------------------------------------------------------------------
     # Public API
@@ -203,9 +227,18 @@ class ContextManager:
     ) -> dict[str, Any]:
         input_limit = self._input_budget()
         started = time.perf_counter()
+        try:
+            await self.compression_runs.interrupt_stale(
+                conversation_id, int(self.config.compression_stale_minutes)
+            )
+        except Exception:
+            logger.debug("Could not mark stale compression runs", exc_info=True)
 
         rows = await self.messages.uncompacted(conversation_id)
         summaries = await self.summaries.active(conversation_id)
+        if await self._maybe_recalibrate(conversation_id):
+            rows = await self.messages.uncompacted(conversation_id)
+            summaries = await self.summaries.active(conversation_id)
         project_block = await self._project_block(user_id, project_id)
         retrieved = (
             list(memories)
@@ -283,6 +316,7 @@ class ContextManager:
         breakdown["compress_trigger"] = self.config.compress_trigger_tokens
         breakdown["warn_threshold"] = self.config.warn_tokens
         breakdown["ratio"] = round(total / max(1, input_limit), 4)
+        breakdown["multimodal"] = self._multimodal_tokens(draft["messages"])
         return {
             "messages": draft["messages"],
             "memories": selected_memories,
@@ -294,6 +328,7 @@ class ContextManager:
             "warning": warning,
             "breakdown": breakdown,
             "compression": compression.as_dict(),
+            "token_calibration": self.tokens.stats(),
         }
 
     # ------------------------------------------------------------------
@@ -302,16 +337,112 @@ class ContextManager:
     def _input_budget(self) -> int:
         return self.config.input_token_budget
 
+    async def _maybe_recalibrate(self, conversation_id: UUID) -> bool:
+        days = int(getattr(self.config, "compression_recalibrate_after_days", 0))
+        if days <= 0:
+            return False
+        versions = await self.summaries.versions(conversation_id, limit=1)
+        if not versions:
+            return False
+        created_at = versions[0].get("created_at")
+        if not isinstance(created_at, datetime):
+            return False
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=timezone.utc)
+        if created_at > datetime.now(timezone.utc) - timedelta(days=days):
+            return False
+        logger.info(
+            "Re-calibrating stale summary for conversation %s (age_days>=%s)",
+            conversation_id,
+            days,
+        )
+        await self.summaries.reset_for_recompaction(conversation_id)
+        return True
+
+    def _multimodal_tokens(self, messages: Sequence[dict[str, Any]]) -> int:
+        count = 0
+        for message in messages:
+            content = message.get("content")
+            if not isinstance(content, list):
+                continue
+            for part in content:
+                if isinstance(part, dict) and part.get("type") in {
+                    "image",
+                    "image_url",
+                    "input_image",
+                }:
+                    count += 1
+        return count * int(self.config.multimodal_image_tokens)
+
+    def observe_prompt_tokens(
+        self, actual_prompt_tokens: int | None, estimated_tokens: int | None
+    ) -> float:
+        return self.tokens.observe(actual_prompt_tokens, estimated_tokens)
+
+    async def manual_compress(
+        self,
+        conversation_id: UUID,
+        *,
+        force: bool = True,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Manual compaction endpoint.
+
+        ``dry_run`` only reports what would be summarized; it never calls the
+        LLM and never marks messages.
+        """
+        rows = await self.messages.uncompacted(conversation_id)
+        turns = split_turns(rows)
+        report = CompressionReport(triggered=True)
+        if len(turns) <= self.config.recent_turn_count:
+            report.skipped = True
+            report.status = "skipped"
+            return report.as_dict()
+        old_turns = turns[: -self.config.recent_turn_count]
+        old_rows = [row for turn in old_turns for row in turn]
+        chunks = self._chunk_turns(old_turns)
+        report.chunks = len(chunks)
+        report.before_tokens = self.tokens.count_messages([row_to_message(row) for row in old_rows])
+        if dry_run:
+            report.status = "dry_run"
+            report.skipped = False
+            report.after_tokens = report.before_tokens
+            return report.as_dict()
+        if not force and report.before_tokens <= self.config.compress_trigger_tokens:
+            report.skipped = True
+            report.status = "skipped"
+            return report.as_dict()
+        result = await self._compact(conversation_id, rows, force=force)
+        return result.as_dict()
+
+    async def compression_report(self, conversation_id: UUID) -> dict[str, Any]:
+        runs = await self.compression_runs.latest(conversation_id, limit=50)
+        summaries = await self.summaries.versions(conversation_id, limit=100)
+        return {
+            "conversation_id": str(conversation_id),
+            "runs": runs,
+            "summaries": summaries,
+            "token_calibration": self.tokens.stats(),
+            "recent_turns_kept": self.config.recent_turn_count,
+        }
+
     async def _safe_memories(
         self, user_id: str, query: str, project_id: UUID | None
     ) -> list[dict[str, Any]]:
         try:
-            return await self.memory.search(
-                user_id,
-                query,
-                limit=max(self.config.max_memory_items, 1) * 3,
-                project_id=project_id,
+            return await asyncio.wait_for(
+                self.memory.search(
+                    user_id,
+                    query,
+                    limit=max(self.config.max_memory_items, 1) * 3,
+                    project_id=project_id,
+                ),
+                timeout=getattr(self.config, "memory_retrieval_timeout_seconds", 8.0),
             )
+        except asyncio.TimeoutError:
+            logger.warning("Long-term memory retrieval timed out; continuing without it")
+            self.memory.mark_embedding_unavailable(60)
+            return []
         except Exception:
             logger.warning("Long-term memory retrieval failed; continuing without it", exc_info=True)
             return []
@@ -367,6 +498,7 @@ class ContextManager:
             return {
                 "name": project.get("name", ""),
                 "description": project.get("description", ""),
+                "phase": project.get("phase", ""),
                 "state": state.get("content") if state else "",
             }
         except Exception:
@@ -385,6 +517,8 @@ class ContextManager:
             block = [f"## 当前项目：{project_block.get('name', '')}"]
             if project_block.get("description"):
                 block.append(project_block["description"])
+            if project_block.get("phase"):
+                block.append(f"当前阶段：{project_block['phase']}")
             if project_block.get("state"):
                 block.append(f"当前状态：{project_block['state']}")
             parts.append("\n".join(block))
@@ -396,9 +530,18 @@ class ContextManager:
                 rendered.append(f"### {label}\n{item.get('content', '')}".strip())
             parts.append("## 历史摘要（较早的对话，原文仍保存在数据库中）\n" + "\n\n".join(rendered))
         if memories:
-            lines = [
-                f"- [{item.get('kind', 'fact')}] {item.get('content', '')}" for item in memories
-            ]
+            lines = []
+            for item in memories:
+                meta = "|".join(
+                    part
+                    for part in (
+                        str(item.get("kind", "fact")),
+                        str(item.get("project_phase") or ""),
+                        str(item.get("event_time") or "")[:10],
+                    )
+                    if part
+                )
+                lines.append(f"- [{meta}] {item.get('content', '')}")
             parts.append("## 相关长期记忆\n" + "\n".join(lines))
         if sources:
             lines = [SEARCH_EVIDENCE_HEADER]
@@ -433,6 +576,7 @@ class ContextManager:
             row_to_message(row) for turn in kept_turns for row in turn
         ]
         messages_in_turns = sanitize_tool_messages(messages_in_turns)
+        messages_in_turns = self._trim_multimodal(messages_in_turns)
         messages = [{"role": "system", "content": system_text}] + messages_in_turns
         if not self._ends_with_query(rows, query):
             messages.append({"role": "user", "content": query})
@@ -463,6 +607,43 @@ class ContextManager:
             "memories": self.tokens.count(memory_text) if memory_text else 0,
             "sources": self.tokens.count(source_text) if source_text else 0,
         }
+
+    def _trim_multimodal(
+        self, messages: Sequence[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Keep only the newest images within the multimodal budget.
+
+        Older images are replaced with a text marker rather than silently
+        charged to the text budget. The current (last) user message is always
+        kept so a just-uploaded image is never dropped.
+        """
+        budget = int(self.config.multimodal_token_budget)
+        per_image = max(1, int(self.config.multimodal_image_tokens))
+        max_images = max(1, min(int(self.config.max_images_per_request), budget // per_image))
+        seen = 0
+        output: list[dict[str, Any]] = []
+        for reverse_index, message in enumerate(reversed(messages)):
+            content = message.get("content")
+            if not isinstance(content, list):
+                output.append(message)
+                continue
+            kept: list[Any] = []
+            for part in reversed(content):
+                is_image = isinstance(part, dict) and part.get("type") in {
+                    "image",
+                    "image_url",
+                    "input_image",
+                }
+                if is_image:
+                    if seen < max_images:
+                        seen += 1
+                        kept.append(part)
+                    else:
+                        kept.append({"type": "text", "text": "[older image omitted]"})
+                else:
+                    kept.append(part)
+            output.append({**message, "content": list(reversed(kept))})
+        return list(reversed(output))
 
     @staticmethod
     def _ends_with_query(rows: Sequence[dict[str, Any]], query: str) -> bool:
@@ -554,17 +735,23 @@ class ContextManager:
     # Compression
     # ------------------------------------------------------------------
     async def _compact(
-        self, conversation_id: UUID, rows: Sequence[dict[str, Any]]
+        self,
+        conversation_id: UUID,
+        rows: Sequence[dict[str, Any]],
+        *,
+        force: bool = False,
     ) -> CompressionReport:
         report = CompressionReport(triggered=True)
         turns = split_turns(rows)
         if len(turns) <= self.config.recent_turn_count:
             report.skipped = True
+            report.status = "skipped"
             return report
         old_turns = turns[: -self.config.recent_turn_count]
         old_rows = [row for turn in old_turns for row in turn]
         if not old_rows:
             report.skipped = True
+            report.status = "skipped"
             return report
 
         lock_key = _lock_key(str(conversation_id))
@@ -572,22 +759,79 @@ class ContextManager:
             acquired = await lock_conn.fetchval("SELECT pg_try_advisory_lock($1)", lock_key)
             if not acquired:
                 report.skipped = True
+                report.status = "locked"
                 logger.info("Compaction already running for conversation %s", conversation_id)
                 return report
             started = time.perf_counter()
             try:
-                chunks = self._chunk_rows(old_rows)
-                for chunk in chunks:
-                    await self._summarize_chunk(conversation_id, chunk, report)
+                chunks = self._chunk_turns(old_turns)
+                report.chunks = len(chunks)
+                for index, chunk in enumerate(chunks):
+                    await self._summarize_chunk(
+                        conversation_id, chunk, report, chunk_index=index
+                    )
                 if report.summary_ids:
                     await self._maybe_roll_up(conversation_id, report)
+                report.status = "completed" if not report.error else "partial"
             except Exception as exc:
                 report.error = f"{type(exc).__name__}: {exc}"
+                report.status = "failed"
                 logger.exception("Context compaction failed for %s", conversation_id)
             finally:
                 report.latency_ms = int((time.perf_counter() - started) * 1000)
                 await lock_conn.execute("SELECT pg_advisory_unlock($1)", lock_key)
+        if report.actual_prompt_tokens and report.estimated_prompt_tokens:
+            report.token_estimation_ratio = round(
+                report.actual_prompt_tokens / report.estimated_prompt_tokens, 4
+            )
         return report
+
+    def _compress_tool_result(self, row: dict[str, Any]) -> dict[str, Any]:
+        """Truncate a single tool result while keeping the call/result pair."""
+        if row.get("role") != "tool":
+            return row
+        limit = max(120, int(self.config.tool_result_max_tokens))
+        content = str(row.get("content", ""))
+        if self.tokens.count(content) <= limit:
+            return row
+        # Approximate characters per token conservatively.
+        max_chars = limit * 2
+        return {
+            **row,
+            "content": content[:max_chars]
+            + f"\n\n[tool result truncated: {len(content)} chars total]",
+            "metadata": {
+                **(row.get("metadata") if isinstance(row.get("metadata"), dict) else {}),
+                "tool_result_truncated": True,
+                "original_chars": len(content),
+            },
+        }
+
+    def _chunk_turns(
+        self, turns: Sequence[Sequence[dict[str, Any]]]
+    ) -> list[list[dict[str, Any]]]:
+        """Chunk on complete-turn boundaries; never split a tool round.
+
+        A single oversized turn is kept whole (its tool results are truncated
+        first), because cutting it would produce an orphan tool message that
+        the model cannot interpret.
+        """
+        chunk_budget = min(24_000, max(3_000, int(self._input_budget() * 0.30)))
+        chunks: list[list[dict[str, Any]]] = []
+        current: list[dict[str, Any]] = []
+        current_tokens = 0
+        for turn in turns:
+            prepared = [self._compress_tool_result(dict(row)) for row in turn]
+            turn_tokens = self.tokens.count_messages([row_to_message(row) for row in prepared])
+            if current and current_tokens + turn_tokens > chunk_budget:
+                chunks.append(current)
+                current = []
+                current_tokens = 0
+            current.extend(prepared)
+            current_tokens += turn_tokens
+        if current:
+            chunks.append(current)
+        return chunks
 
     def _chunk_rows(self, rows: Sequence[dict[str, Any]]) -> list[list[dict[str, Any]]]:
         chunk_budget = min(24_000, max(3_000, int(self._input_budget() * 0.30)))
@@ -611,28 +855,57 @@ class ContextManager:
         conversation_id: UUID,
         chunk: Sequence[dict[str, Any]],
         report: CompressionReport,
+        *,
+        chunk_index: int = 0,
     ) -> None:
+        if not chunk:
+            return
+        chunk_ids = [int(row["id"]) for row in chunk]
+        idempotency_key = f"L1:{chunk_ids[0]}:{chunk_ids[-1]}:{len(chunk_ids)}"
+        run_id, already_done = await self.compression_runs.begin(
+            conversation_id,
+            idempotency_key=idempotency_key,
+            level=1,
+            chunk_index=chunk_index,
+            from_message_id=chunk_ids[0],
+            to_message_id=chunk_ids[-1],
+        )
+        report.run_ids.append(str(run_id))
+        if already_done:
+            # A previous run persisted the summary but may have crashed before
+            # marking the messages; finish that idempotent step now.
+            await self.messages.mark_compacted(chunk_ids)
+            report.resumed = True
+            report.compressed_messages += len(chunk_ids)
+            return
         previous = await self.summaries.active_level(conversation_id, 1)
         previous_payload = self._previous_payload(previous)
         dialogue = "\n".join(
             f"{row.get('role')}: {truncate_chars(str(row.get('content', '')), 6000)}"
             for row in chunk
         )
+        estimated_input = self.tokens.count(dialogue) + 200
         try:
             result: SummaryResult = await self.summarizer.summarize_l1(
                 previous_payload,
                 dialogue,
                 conversation_id=conversation_id,
                 max_tokens=self.config.summary_request_max_tokens,
+                estimated_input_tokens=estimated_input,
             )
-        except Exception:
+        except Exception as exc:
+            await self.compression_runs.fail(run_id, f"{type(exc).__name__}: {exc}")
             logger.exception("L1 summarization call failed; messages stay uncompacted")
             raise
 
-        chunk_ids = [int(row["id"]) for row in chunk]
-        from_id = int(previous["covers_from_message_id"]) if previous and previous.get("covers_from_message_id") else min(chunk_ids)
+        from_id = (
+            int(previous["covers_from_message_id"])
+            if previous and previous.get("covers_from_message_id")
+            else min(chunk_ids)
+        )
         to_id = max(chunk_ids)
         parent_ids = [previous["id"]] if previous else []
+        coverage = len(chunk_ids)
         summary_id = await self.summaries.insert_version(
             conversation_id,
             1,
@@ -644,16 +917,31 @@ class ContextManager:
             structured=result.structured.to_prompt_dict(),
             source_message_ids=chunk_ids,
             model=getattr(self.llm, "model", ""),
-            compression_run_id=uuid.uuid4(),
+            compression_run_id=run_id,
+            actual_input_tokens=result.input_tokens,
+            estimated_input_tokens=estimated_input,
+            compression_status="complete",
+            covered_turn_count=coverage,
         )
         # Persist first, then mark: a failed summary never hides raw messages.
         await self.messages.mark_compacted(chunk_ids)
+        await self.compression_runs.complete(
+            run_id,
+            {
+                "summary_id": str(summary_id),
+                "messages": coverage,
+                "estimated_input_tokens": estimated_input,
+                "actual_input_tokens": result.input_tokens,
+            },
+        )
         report.summary_ids.append(str(summary_id))
         report.levels.append(1)
-        report.compressed_messages += len(chunk_ids)
+        report.compressed_messages += coverage
+        report.estimated_prompt_tokens += estimated_input
+        report.actual_prompt_tokens += int(result.input_tokens or 0)
         logger.info(
             "Compacted %s messages into L1 summary %s (covers %s-%s)",
-            len(chunk_ids),
+            coverage,
             summary_id,
             from_id,
             to_id,
@@ -668,6 +956,19 @@ class ContextManager:
         if int(active_l1.get("token_estimate") or 0) <= self.config.summary_level1_max_tokens:
             return
         active_l2 = await self.summaries.active_level(conversation_id, 2)
+        idempotency_key = (
+            f"L2:{active_l1.get('covers_from_message_id')}:"
+            f"{active_l1.get('covers_to_message_id')}:{active_l1.get('version')}"
+        )
+        run_id, already_done = await self.compression_runs.begin(
+            conversation_id,
+            idempotency_key=idempotency_key,
+            level=2,
+            from_message_id=active_l1.get("covers_from_message_id"),
+            to_message_id=active_l1.get("covers_to_message_id"),
+        )
+        if already_done:
+            return
         try:
             result = await self.summarizer.summarize_l2(
                 self._stored_payload(active_l2),
@@ -691,13 +992,20 @@ class ContextManager:
                 structured=result.structured.to_prompt_dict(),
                 source_message_ids=list(active_l1.get("source_message_ids") or []),
                 model=getattr(self.llm, "model", ""),
-                compression_run_id=uuid.uuid4(),
+                compression_run_id=run_id,
+                actual_input_tokens=result.input_tokens,
+                estimated_input_tokens=None,
+                compression_status="complete",
             )
             await self.summaries.deactivate(conversation_id, 1)
+            await self.compression_runs.complete(
+                run_id, {"summary_id": str(summary_id), "level": 2}
+            )
             report.summary_ids.append(str(summary_id))
             report.levels.append(2)
             logger.info("Rolled L1 into L2 summary %s", summary_id)
-        except Exception:
+        except Exception as exc:
+            await self.compression_runs.fail(run_id, f"{type(exc).__name__}: {exc}")
             # L1 already persisted and compacted; a failed roll-up is retried next turn.
             logger.exception("L2 roll-up failed; keeping the L1 summary active")
 

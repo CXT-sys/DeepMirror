@@ -32,7 +32,10 @@ import time
 from typing import Any, TypedDict
 from uuid import UUID
 
+import asyncio
+
 from langgraph.graph import END, START, StateGraph
+from langgraph.config import get_stream_writer
 
 from app.config import settings
 from app.context_manager import ContextManager
@@ -56,6 +59,13 @@ class AgentState(TypedDict, total=False):
     project_id: str | None
     user_input: str
     user_message_id: int
+    # Per-turn generation configuration (not persistent conversation state).
+    thinking_mode: bool
+    reasoning_effort: str
+    search_mode: str
+    protocol: str
+    stream: bool
+    run_id: str
     # Transient per-turn data (cleared by load_conversation)
     memory_context: list[dict[str, Any]]
     need_search: bool
@@ -65,6 +75,8 @@ class AgentState(TypedDict, total=False):
     search_brief: list[dict[str, Any]]
     search_count: int
     answer: str
+    answer_thinking: str
+    answer_blocks: list[dict[str, Any]]
     assistant_message_id: int
     context_metrics: dict[str, Any]
     memory_retrieval_ms: int
@@ -103,6 +115,16 @@ def build_graph(
     pool = context_manager.pool
     search_sources = search_sources or SearchSourceRepository(pool)
 
+    def native_tools(state: AgentState) -> list[dict[str, Any]]:
+        if state.get("search_mode") != "native":
+            return []
+        tools: list[dict[str, Any]] = []
+        if getattr(config, "native_read_url", True):
+            tools.append({"type": "deepseek_read_url", "name": "deepseek_read_url"})
+        if getattr(config, "native_web_search", True):
+            tools.append({"type": "deepseek_web_search", "name": "deepseek_web_search"})
+        return tools
+
     async def load_conversation(state: AgentState) -> dict[str, Any]:
         conversation_id = UUID(state["conversation_id"])
         user_id = state["user_id"]
@@ -127,6 +149,8 @@ def build_graph(
             "search_brief": [],
             "search_count": 0,
             "answer": "",
+            "answer_thinking": "",
+            "answer_blocks": [],
             "assistant_message_id": 0,
             "context_metrics": {},
             "memory_retrieval_ms": 0,
@@ -143,12 +167,23 @@ def build_graph(
         project_id = UUID(state["project_id"]) if state.get("project_id") else None
         started = time.perf_counter()
         try:
-            found = await memory.search(
-                state["user_id"],
-                state["user_input"],
-                limit=config.max_memory_items,
-                project_id=project_id,
+            found = await asyncio.wait_for(
+                memory.search(
+                    state["user_id"],
+                    state["user_input"],
+                    limit=config.max_memory_items,
+                    project_id=project_id,
+                ),
+                timeout=getattr(config, "memory_retrieval_timeout_seconds", 8.0),
             )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "Memory retrieval timed out; continuing without memory "
+                "(conversation=%s)",
+                state["conversation_id"],
+            )
+            memory.mark_embedding_unavailable(60)
+            found = []
         except Exception:
             logger.warning("Memory retrieval node failed; continuing without memory", exc_info=True)
             found = []
@@ -158,6 +193,14 @@ def build_graph(
 
     async def plan(state: AgentState) -> dict[str, Any]:
         conversation_id = UUID(state["conversation_id"])
+        if state.get("search_mode") == "native":
+            # Native DeepSeek search runs inside the answer call; never run the
+            # custom SearXNG pipeline for the same turn.
+            return {
+                "need_search": False,
+                "search_queries": [],
+                "search_decision": "native DeepSeek tools",
+            }
         recent = await messages.recent(conversation_id, 6)
         dialogue = "\n".join(
             f"{row.get('role')}: {str(row.get('content', ''))[:800]}" for row in recent
@@ -259,21 +302,130 @@ def build_graph(
             memories=state.get("memory_context", []),
         )
         context_build_ms = int((time.perf_counter() - started) * 1000)
-        text = await llm.complete(
-            built["messages"],
-            max_tokens=config.model_output_tokens,
-            purpose="chat_answer",
-            conversation_id=conversation_id,
+        thinking_mode = bool(state.get("thinking_mode", False))
+        search_mode = state.get("search_mode") or "custom"
+        protocol = state.get("protocol") or (
+            "messages" if thinking_mode or search_mode == "native" else "chat"
         )
-        if not text.strip():
-            text = "抱歉，本轮没有生成有效回答。"
+        tools = native_tools(state)
+        answer_text = ""
+        answer_thinking = ""
+        answer_blocks: list[dict[str, Any]] = []
+        answer_title: str | None = None
+        usage: Any | None = None
+        stream_error: str | None = None
+
+        if state.get("stream"):
+            writer = get_stream_writer()
+            writer(
+                {
+                    "type": "meta",
+                    "conversation_id": str(conversation_id),
+                    "run_id": state.get("run_id", ""),
+                    "thinking_mode": thinking_mode,
+                    "search_mode": search_mode,
+                    "protocol": protocol,
+                    "estimated_tokens": built["estimated_tokens"],
+                }
+            )
+            try:
+                if protocol == "messages":
+                    async for event in llm.stream_messages(
+                        built["messages"],
+                        max_tokens=config.model_output_tokens,
+                        purpose="chat_answer",
+                        conversation_id=conversation_id,
+                        thinking_mode=thinking_mode,
+                        reasoning_effort=state.get("reasoning_effort"),
+                        tools=tools,
+                        estimated_input_tokens=built["estimated_tokens"],
+                    ):
+                        event_type = event.get("type")
+                        if event_type == "thinking_delta":
+                            answer_thinking += str(event.get("text", ""))
+                            writer({"type": "thinking", "text": event.get("text", "")})
+                        elif event_type == "text_delta":
+                            answer_text += str(event.get("text", ""))
+                            writer({"type": "delta", "text": event.get("text", "")})
+                        elif event_type == "block_start":
+                            block = event.get("block") or {}
+                            if block.get("type") not in {"text", "thinking"}:
+                                answer_blocks.append(block)
+                                writer({"type": "block", "block": block})
+                        elif event_type == "citation":
+                            writer({"type": "citation", "citation": event.get("citation")})
+                        elif event_type == "error":
+                            stream_error = str(event.get("message") or "LLM stream error")
+                            writer({"type": "error", "message": stream_error})
+                        elif event_type == "result":
+                            answer_text = str(event.get("text") or answer_text)
+                            answer_thinking = str(event.get("thinking") or answer_thinking)
+                            answer_blocks = list(event.get("blocks") or answer_blocks)
+                            answer_title = event.get("title")
+                            usage = event.get("usage")
+                else:
+                    async for event in llm.stream_chat(
+                        built["messages"],
+                        max_tokens=config.model_output_tokens,
+                        purpose="chat_answer",
+                        conversation_id=conversation_id,
+                        thinking_mode=thinking_mode,
+                        reasoning_effort=state.get("reasoning_effort"),
+                        estimated_input_tokens=built["estimated_tokens"],
+                    ):
+                        event_type = event.get("type")
+                        if event_type == "thinking_delta":
+                            answer_thinking += str(event.get("text", ""))
+                            writer({"type": "thinking", "text": event.get("text", "")})
+                        elif event_type == "text_delta":
+                            answer_text += str(event.get("text", ""))
+                            writer({"type": "delta", "text": event.get("text", "")})
+                        elif event_type == "usage":
+                            usage = event.get("usage")
+            except Exception as exc:
+                stream_error = f"{type(exc).__name__}: {exc}"
+                logger.exception("Streaming answer failed")
+                writer({"type": "error", "message": stream_error})
+        else:
+            result = await llm.complete_with_usage(
+                built["messages"],
+                max_tokens=config.model_output_tokens,
+                purpose="chat_answer",
+                conversation_id=conversation_id,
+                thinking_mode=thinking_mode,
+                reasoning_effort=state.get("reasoning_effort"),
+                protocol=protocol,
+                tools=tools,
+                estimated_input_tokens=built["estimated_tokens"],
+            )
+            answer_text = result.text
+            answer_thinking = result.thinking
+            answer_blocks = list(result.blocks)
+            answer_title = result.title
+            usage = result.usage
+
+        if usage is not None and getattr(usage, "prompt_tokens", None):
+            context_manager.observe_prompt_tokens(
+                usage.prompt_tokens, built["estimated_tokens"]
+            )
+        if not answer_text.strip():
+            answer_text = "抱歉，本轮没有生成有效回答。"
+        native_brief: list[dict[str, Any]] = []
+        for block in answer_blocks:
+            if block.get("type") != "web_search_tool_result":
+                continue
+            for item in block.get("content") or []:
+                if isinstance(item, dict) and item.get("type") == "web_search_result":
+                    native_brief.append(
+                        {"title": item.get("title", ""), "url": item.get("url", "")}
+                    )
         if sources:
             tail_lines = [
                 f"[{index}] [{item.get('title') or item.get('url')}]({item.get('url')})"
                 for index, item in enumerate(sources, start=1)
             ]
-            if "### 来源" not in text:
-                text += "\n\n### 来源\n" + "\n".join(tail_lines)
+            if "### 来源" not in answer_text:
+                answer_text += "\n\n### 来源\n" + "\n".join(tail_lines)
         metrics = {
             "estimated_tokens": built["estimated_tokens"],
             "input_budget": built["input_budget"],
@@ -283,16 +435,58 @@ def build_graph(
             "compression": built["compression"],
             "memories_used": len(built["memories"]),
             "summaries_used": len(built["summaries"]),
-            "sources_used": len(sources),
+            "sources_used": len(sources) + len(native_brief),
             "memory_retrieval_ms": int(state.get("memory_retrieval_ms", 0)),
             "search_ms": int(state.get("search_ms", 0)),
             "context_build_ms": context_build_ms,
+            "protocol": protocol,
+            "thinking_mode": thinking_mode,
+            "search_mode": search_mode,
+            "native_search_results": len(native_brief),
+            "actual_prompt_tokens": getattr(usage, "prompt_tokens", None),
+            "actual_completion_tokens": getattr(usage, "completion_tokens", None),
+            "token_calibration": built.get("token_calibration", {}),
+            "stream_error": stream_error,
+            "title": answer_title,
         }
-        return {"answer": text, "context_metrics": metrics}
+        result: dict[str, Any] = {
+            "answer": answer_text,
+            "answer_thinking": answer_thinking,
+            "answer_blocks": answer_blocks,
+            "protocol": protocol,
+            "context_metrics": metrics,
+        }
+        if native_brief:
+            result["search_brief"] = native_brief
+        return result
 
     async def save_assistant(state: AgentState) -> dict[str, Any]:
         conversation_id = UUID(state["conversation_id"])
         answer_text = state.get("answer", "")
+        metrics = state.get("context_metrics", {}) or {}
+        native_sources: list[dict[str, Any]] = []
+        for block in state.get("answer_blocks", []):
+            if block.get("type") != "web_search_tool_result":
+                continue
+            for item in block.get("content") or []:
+                if not isinstance(item, dict) or item.get("type") != "web_search_result":
+                    continue
+                native_sources.append(
+                    {
+                        "title": item.get("title") or item.get("url") or "",
+                        "url": item.get("url") or "",
+                        "snippet": item.get("snippet") or "",
+                        "text": item.get("snippet") or "",
+                    }
+                )
+        native_source_ids: list[UUID] = []
+        if native_sources:
+            try:
+                native_source_ids = await search_sources.save_many(
+                    conversation_id, None, native_sources
+                )
+            except Exception:
+                logger.warning("Could not persist native search sources", exc_info=True)
         assistant_message_id = await messages.insert(
             conversation_id,
             "assistant",
@@ -300,15 +494,40 @@ def build_graph(
             token_estimate=context_manager.tokens.count(answer_text),
             metadata={
                 "model": getattr(llm, "model", ""),
-                "search_source_ids": state.get("search_source_ids", []),
-                "context": state.get("context_metrics", {}),
+                "protocol": state.get("protocol", ""),
+                "thinking_mode": bool(state.get("thinking_mode", False)),
+                "search_mode": state.get("search_mode", "custom"),
+                "thinking": state.get("answer_thinking", ""),
+                "blocks": state.get("answer_blocks", []),
+                "search_source_ids": [
+                    *(state.get("search_source_ids", []) or []),
+                    *[str(value) for value in native_source_ids],
+                ],
+                "context": metrics,
+                "run_id": state.get("run_id", ""),
+                "actual_prompt_tokens": metrics.get("actual_prompt_tokens"),
+                "estimated_input_tokens": metrics.get("estimated_tokens"),
             },
         )
-        if state.get("search_source_ids"):
-            await search_sources.attach_message(
-                [UUID(value) for value in state["search_source_ids"]], assistant_message_id
-            )
+        source_ids = [
+            *[UUID(value) for value in state.get("search_source_ids", []) or []],
+            *native_source_ids,
+        ]
+        if source_ids:
+            await search_sources.attach_message(source_ids, assistant_message_id)
+        generated_title = metrics.get("title")
+        if generated_title and str(generated_title).strip():
+            try:
+                await conversations.update(
+                    conversation_id,
+                    state["user_id"],
+                    title=str(generated_title).strip()[:200],
+                )
+            except Exception:
+                logger.debug("Could not apply generated title", exc_info=True)
         # Free the checkpoint: memory text was only needed for this answer.
+        # The current turn's blocks/thinking stay until the next
+        # load_conversation resets them; they are never the full history.
         return {
             "assistant_message_id": assistant_message_id,
             "memory_context": [],
@@ -316,11 +535,29 @@ def build_graph(
 
     async def extract_memory(state: AgentState) -> dict[str, Any]:
         conversation_id = UUID(state["conversation_id"])
+        project_id = UUID(state["project_id"]) if state.get("project_id") else None
         try:
+            extraction = await memory.build_extraction_context(
+                conversation_id,
+                state["user_id"],
+                project_id=project_id,
+                message_limit=14,
+            )
             candidates = await memory.extract_candidates(
                 state["user_input"],
                 state.get("answer", ""),
                 conversation_id=conversation_id,
+                history=extraction.get("context", ""),
+                source_messages=extraction.get("messages", []),
+                project_phase=extraction.get("project_phase") or None,
+                fallback_source_ids=[
+                    value
+                    for value in (
+                        state.get("user_message_id"),
+                        state.get("assistant_message_id"),
+                    )
+                    if value
+                ],
             )
         except Exception:
             logger.warning("Memory extraction failed; the answer is still valid", exc_info=True)

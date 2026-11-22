@@ -1,7 +1,8 @@
 # 系统架构说明
 
-本文档描述 DeepMirror（Personal Research Agent）在 P0–P3 阶段的最终架构、数据流、
-关键设计决策与兼容性约定。
+本文档描述 DeepMirror（Personal Research Agent）在 P0–P4 阶段的最终架构、数据流、
+关键设计决策与兼容性约定。2026-11 新增官方 chat-demo 兼容层、多协议 LLM 适配、
+云端 Embedding/Reranker、原生/自研双搜索模式与可恢复 SSE，详见第 10 节。
 
 ## 1. 分层
 
@@ -36,7 +37,8 @@
         │ 唯一规范数据源 │            │ 可重建向量索引 │
         └────────────────┘            └────────────────┘
 
-外部依赖：LLM API（DeepSeek/SiliconFlow）、SearXNG、trafilatura、FastEmbed
+外部依赖：DeepSeek Messages/Responses/Chat Completions、SiliconFlow Embedding/Reranker、
+SearXNG、trafilatura。`FastEmbedder` 仅为显式 opt-in 的本地回退。
 ```
 
 ## 2. 请求时序（一次对话）
@@ -158,7 +160,48 @@ score = clamp(0.68·cosine
 
 ## 9. 扩展点
 
-- `Embedder` 协议：可替换为云端 Embedding 或公司内部模型。
+- `Embedder` / `Reranker` 协议：云端 OpenAI 兼容实现为默认，可替换为公司内部服务。
 - `MemoryManager` 的抽取/冲突提示词：可替换为 Mem0/Graphiti 适配器，但保持单一规范源。
 - `SummaryService`：可增加 L3、实体图谱或摘要校正任务。
 - `UsageRecorder`：可接入 Prometheus/OpenTelemetry。
+
+## 10. 2026-11 扩展架构（P4）
+
+```text
+Browser (official chat-demo fork)
+  │  仅持有 API_ACCESS_TOKEN
+  ▼
+FastAPI /anthropic/v1/messages ──► 会话/消息镜像（PostgreSQL）
+  │        │
+  │        ├─ memory.search → system 注入
+  │        ├─ X-Search-Mode:
+  │        │    native → DeepSeek 原生工具直通
+  │        │    custom → LangGraph/SearXNG → 证据注入 → 移除原生工具
+  │        ▼
+  │      DeepSeek Messages API（stream 原样透传）
+  │        │ thinking/signature/server_tool_use/citations
+  │        ▼
+  └── SSE 原样返回浏览器；结束时持久化 blocks/thinking/usage/来源
+```
+
+关键决策：
+
+1. **浏览器不接触上游 Key**：`app/security.py` 校验应用令牌，`app/official_chat.py` 注入上游 Key。
+2. **协议不丢块**：`MessageStreamAccumulator` 保留 thinking、signature、server_tool_use、
+   web_search/web_fetch 结果与 citations；`DeepSeekClient._merge_system()` 把
+   `reasoning_content` 还原为 thinking 块，供工具多轮回传。
+3. **两套搜索互斥**：native 只走 DeepSeek 服务端工具；custom 会删除原生工具并用自有
+   SearXNG 结果替换，避免同一轮重复搜索。
+4. **历史权威源**：`/ui/sessions` 把完整 chat-demo Session 写入
+   `conversations.metadata.client_state`，同时按 `client_id` 幂等镜像到 `messages`；
+   IndexedDB 只做缓存/离线回退。
+5. **可恢复 SSE**：`stream_runs` + `stream_events` 保存 seq；`Last-Event-ID` 重放；
+   客户端断开时把已生成部分落库为 `stopped`。
+6. **压缩可恢复**：`compression_runs` 的 `(conversation_id, idempotency_key)` 唯一；
+   completed 的 chunk 不重复摘要；`memory_item_versions` 保留记忆历史。
+7. **Token 校准**：`TokenCounter.observe()` 用真实 usage 校正估算；
+   `model_usage.estimation_ratio` 与摘要 `actual/estimated_input_tokens` 可审计。
+8. **云端 Embedding**：`OpenAIEmbedder` 调用 `POST {base}/embeddings`；
+   启动不下载模型；`BGEAPIReranker` 调用 `/rerank`，失败回退混合分。
+
+新增数据表/列见 `sql/004_official_chat.sql`（完全增量，不修改 001–003）。

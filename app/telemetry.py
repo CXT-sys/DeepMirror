@@ -28,6 +28,7 @@ class LLMUsage:
     latency_ms: int | None = None
     estimated_input_tokens: int | None = None
     cached_input_tokens: int | None = None
+    reasoning_tokens: int | None = None
 
 
 class UsageRecorder:
@@ -37,7 +38,14 @@ class UsageRecorder:
         self.repository = repository
         self.enabled = enabled
 
-    async def record(self, usage: LLMUsage, *, conversation_id: UUID | None = None) -> None:
+    async def record(
+        self,
+        usage: LLMUsage,
+        *,
+        conversation_id: UUID | None = None,
+        protocol: str = "",
+        provider_request_id: str | None = None,
+    ) -> None:
         if not self.enabled or self.repository is None:
             return
         cost = None
@@ -60,6 +68,9 @@ class UsageRecorder:
             cached_input_tokens=usage.cached_input_tokens,
             latency_ms=usage.latency_ms,
             cost_usd=cost,
+            protocol=protocol,
+            provider_request_id=provider_request_id,
+            reasoning_tokens=usage.reasoning_tokens,
         )
 
 

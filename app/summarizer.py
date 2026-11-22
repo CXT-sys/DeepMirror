@@ -189,6 +189,7 @@ class SummaryResult:
     raw: str
     input_tokens: int | None = None
     output_tokens: int | None = None
+    usage: Any | None = None
 
 
 class SummaryService:
@@ -204,6 +205,7 @@ class SummaryService:
         *,
         conversation_id: Any = None,
         max_tokens: int = 2200,
+        estimated_input_tokens: int | None = None,
     ) -> SummaryResult:
         previous_json = previous or {}
         prompt = [
@@ -218,7 +220,12 @@ class SummaryService:
                 ),
             },
         ]
-        return await self._run(prompt, conversation_id=conversation_id, max_tokens=max_tokens)
+        return await self._run(
+            prompt,
+            conversation_id=conversation_id,
+            max_tokens=max_tokens,
+            estimated_input_tokens=estimated_input_tokens,
+        )
 
     async def summarize_l2(
         self,
@@ -227,6 +234,7 @@ class SummaryService:
         *,
         conversation_id: Any = None,
         max_tokens: int = 2500,
+        estimated_input_tokens: int | None = None,
     ) -> SummaryResult:
         prompt = [
             {"role": "system", "content": L2_SYSTEM_PROMPT},
@@ -240,20 +248,34 @@ class SummaryService:
                 ),
             },
         ]
-        return await self._run(prompt, conversation_id=conversation_id, max_tokens=max_tokens)
+        return await self._run(
+            prompt,
+            conversation_id=conversation_id,
+            max_tokens=max_tokens,
+            estimated_input_tokens=estimated_input_tokens,
+        )
 
     async def _run(
-        self, prompt: list[dict[str, str]], *, conversation_id: Any, max_tokens: int
+        self,
+        prompt: list[dict[str, str]],
+        *,
+        conversation_id: Any,
+        max_tokens: int,
+        estimated_input_tokens: int | None = None,
     ) -> SummaryResult:
         if self.llm is None:
             raise RuntimeError("No LLM configured for summarization")
-        raw = await self.llm.complete(
+        result = await self.llm.complete_with_usage(
             prompt,
             max_tokens=max_tokens,
             purpose="context_summary",
             conversation_id=conversation_id,
             json_mode=True,
+            thinking_mode=False,
+            protocol="chat",
+            estimated_input_tokens=estimated_input_tokens,
         )
+        raw = result.text
         parsed = extract_json_object(raw)
         if parsed is None:
             logger.warning("Summary LLM returned non-JSON output; storing prose fallback")
@@ -265,7 +287,14 @@ class SummaryService:
                 logger.exception("Summary JSON failed validation; storing prose fallback")
                 structured = StructuredSummary(important_facts=[truncate_chars(raw, 4000)])
         content = structured.render_markdown()
-        return SummaryResult(structured=structured, content=content, raw=raw)
+        return SummaryResult(
+            structured=structured,
+            content=content,
+            raw=raw,
+            input_tokens=result.usage.prompt_tokens,
+            output_tokens=result.usage.completion_tokens,
+            usage=result.usage,
+        )
 
 
 def _json(value: Any) -> str:

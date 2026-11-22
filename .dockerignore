@@ -1,0 +1,15 @@
+.git
+.pgdata
+.env
+.env.local
+__pycache__
+*.pyc
+.pytest_cache
+.vscode
+models
+frontend/node_modules
+frontend/dist
+frontend/.pnpm-store
+tests
+docs
+*.log

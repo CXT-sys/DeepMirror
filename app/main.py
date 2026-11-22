@@ -2,27 +2,34 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 import time
 from collections import deque
 from contextlib import asynccontextmanager
-from hmac import compare_digest
+from datetime import datetime, timezone
 from typing import Any, Optional
 from uuid import UUID, uuid4
 
 import asyncpg
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, Field
 from qdrant_client import AsyncQdrantClient
 
 from app.config import settings
 from app.context_manager import ContextManager
 from app.database import check_database, run_migrations
+from app.embeddings import build_embedder, build_reranker
 from app.graph import build_graph
 from app.llm import DeepSeekClient
 from app.memory import MemoryInput, MemoryManager
+from app.model_profile import ModelProfileCache
+from app.official_chat import router as official_router
 from app.repositories import (
     ConversationRepository,
     MessageRepository,
@@ -32,6 +39,7 @@ from app.repositories import (
     UsageRepository,
 )
 from app.search import WebSearch
+from app.security import require_api_key
 from app.telemetry import UsageRecorder
 
 logger = logging.getLogger(__name__)
@@ -44,6 +52,12 @@ class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=30000)
     conversation_id: Optional[UUID] = None
     project_id: Optional[UUID] = None
+    thinking_mode: bool | None = None
+    reasoning_effort: str | None = None
+    search_mode: str | None = None
+    stream: bool = False
+    run_id: UUID | None = None
+    continue_from_message_id: int | None = None
 
 
 class ChatResponse(BaseModel):
@@ -59,6 +73,12 @@ class ChatResponse(BaseModel):
     user_message_id: int | None = None
     assistant_message_id: int | None = None
     project_id: str | None = None
+    thinking: str = ""
+    blocks: list[dict[str, Any]] = Field(default_factory=list)
+    protocol: str = ""
+    search_mode: str = ""
+    actual_prompt_tokens: int | None = None
+    token_calibration: dict[str, Any] = Field(default_factory=dict)
 
 
 class ConversationUpdate(BaseModel):
@@ -128,10 +148,28 @@ async def lifespan(app: FastAPI):
 
     pool = await asyncpg.create_pool(settings.database_url, min_size=1, max_size=8)
     await run_migrations(pool)
+    try:
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """DELETE FROM stream_runs
+                   WHERE created_at < NOW() - make_interval(secs => $1)""",
+                settings.stream_retention_seconds,
+            )
+    except Exception:
+        logger.debug("Could not prune old stream runs", exc_info=True)
 
     usage_repository = UsageRepository(pool, enabled=settings.model_usage_enabled)
     usage_recorder = UsageRecorder(usage_repository)
     llm = DeepSeekClient(usage_recorder=usage_recorder)
+    # Learn the real context window instead of assuming 128K.
+    profile_cache = ModelProfileCache(ttl_seconds=settings.model_profile_cache_seconds)
+    try:
+        profile = await profile_cache.get(llm, settings.deepseek_model)
+        changed = ModelProfileCache.apply(settings, profile)
+        if changed:
+            logger.info("Applied model profile %s: %s", profile.model, changed)
+    except Exception:
+        logger.warning("Model capability discovery failed; using configured budget", exc_info=True)
     if settings.qdrant_local_path:
         qdrant = AsyncQdrantClient(location=settings.qdrant_local_path)
     else:
@@ -142,8 +180,17 @@ async def lifespan(app: FastAPI):
     messages = MessageRepository(pool)
     summaries = SummaryRepository(pool)
     search_sources = SearchSourceRepository(pool)
-    memory = MemoryManager(pool, qdrant, llm, projects=projects)
-    await memory.initialize()
+    embedder = build_embedder(settings)
+    reranker = build_reranker(settings)
+    memory = MemoryManager(
+        pool,
+        qdrant,
+        llm,
+        embedder=embedder,
+        reranker=reranker,
+        projects=projects,
+    )
+    await memory.initialize(warmup=False)
 
     context_manager = ContextManager(
         pool,
@@ -163,11 +210,16 @@ async def lifespan(app: FastAPI):
     app.state.context_manager = context_manager
     app.state.web_search = web_search
     app.state.usage_repository = usage_repository
+    app.state.usage_recorder = usage_recorder
     app.state.projects = projects
     app.state.conversations = conversations
     app.state.messages = messages
     app.state.summaries = summaries
     app.state.search_sources = search_sources
+    app.state.embedder = embedder
+    app.state.reranker = reranker
+    app.state.model_profiles = profile_cache
+    app.state.background_tasks = set()
 
     # LangGraph owns its checkpoint connection/tables for the app lifespan.
     async with AsyncPostgresSaver.from_conn_string(settings.database_url) as saver:
@@ -188,15 +240,32 @@ async def lifespan(app: FastAPI):
             await web_search.close()
             await qdrant.close()
             await llm.close()
+            for closable in (embedder, reranker):
+                close = getattr(closable, "close", None)
+                if close is not None:
+                    try:
+                        await close()
+                    except Exception:
+                        logger.debug("Failed to close embedding/reranker client", exc_info=True)
             await pool.close()
 
 
 app = FastAPI(
     title="Personal Research Agent",
-    version="0.2.0",
+    version="0.3.0",
     description="DeepSeek API + LangGraph + PostgreSQL + Qdrant + SearXNG",
     lifespan=lifespan,
 )
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.cors_origin_list or ["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+    expose_headers=["X-Request-ID", "X-Conversation-Id", "X-Search-Mode"],
+)
+app.include_router(official_router)
 
 app.state.rate_limiter = RateLimiter(settings.api_rate_limit_per_minute)
 
@@ -242,11 +311,6 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
 # ----------------------------------------------------------------------
 # Auth
 # ----------------------------------------------------------------------
-def require_api_key(x_api_key: str | None = Header(default=None)) -> None:
-    if not x_api_key or not compare_digest(x_api_key, settings.api_access_token):
-        raise HTTPException(status_code=401, detail="Invalid API key")
-
-
 Auth = Depends(require_api_key)
 
 
@@ -255,7 +319,7 @@ Auth = Depends(require_api_key)
 # ----------------------------------------------------------------------
 @app.get("/health")
 async def health() -> dict[str, Any]:
-    return {"status": "ok", "model": settings.deepseek_model, "version": "0.2.0"}
+    return {"status": "ok", "model": settings.deepseek_model, "version": "0.3.0"}
 
 
 @app.get("/health/ready")
@@ -279,11 +343,22 @@ async def ready() -> JSONResponse:
 # ----------------------------------------------------------------------
 # Chat
 # ----------------------------------------------------------------------
-@app.post("/chat", response_model=ChatResponse)
-async def chat(request: ChatRequest, _: None = Auth) -> ChatResponse:
+@app.post("/chat", response_model=None)
+async def chat(request: ChatRequest, http_request: Request, _: None = Auth):
+    if request.stream:
+        # Same endpoint, SSE mode: reuse the resumable stream implementation.
+        return await chat_stream(request, http_request, None, None)
     pool: asyncpg.Pool = app.state.pool
     conversation_id = request.conversation_id or uuid4()
     user_id = settings.default_user_id
+    thinking_mode = (
+        request.thinking_mode
+        if request.thinking_mode is not None
+        else settings.thinking_mode
+    )
+    search_mode = (request.search_mode or settings.search_mode).lower()
+    if search_mode not in {"native", "custom", "auto"}:
+        raise HTTPException(status_code=422, detail="search_mode must be native, custom or auto")
 
     await app.state.conversations.ensure(
         conversation_id, user_id, project_id=request.project_id
@@ -304,6 +379,11 @@ async def chat(request: ChatRequest, _: None = Auth) -> ChatResponse:
                 "project_id": str(request.project_id) if request.project_id else None,
                 "user_input": request.message,
                 "user_message_id": user_message_id,
+                "thinking_mode": thinking_mode,
+                "reasoning_effort": request.reasoning_effort or settings.reasoning_effort,
+                "search_mode": search_mode,
+                "stream": False,
+                "run_id": str(request.run_id or uuid4()),
             },
             config=config,
         )
@@ -312,7 +392,7 @@ async def chat(request: ChatRequest, _: None = Auth) -> ChatResponse:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
         # Keep the user's original message so a retry is possible.
-        logger.exception("Agent execution failed (request_id=%s)", getattr(request.state, "request_id", ""))
+        logger.exception("Agent execution failed (request_id=%s)", getattr(http_request.state, "request_id", ""))
         raise HTTPException(
             status_code=502, detail=f"Agent execution failed: {type(exc).__name__}"
         ) from exc
@@ -332,12 +412,271 @@ async def chat(request: ChatRequest, _: None = Auth) -> ChatResponse:
         user_message_id=user_message_id,
         assistant_message_id=result.get("assistant_message_id"),
         project_id=result.get("project_id"),
+        thinking=result.get("answer_thinking", ""),
+        blocks=result.get("answer_blocks", []),
+        protocol=result.get("protocol", ""),
+        search_mode=metrics.get("search_mode", search_mode),
+        actual_prompt_tokens=metrics.get("actual_prompt_tokens"),
+        token_calibration=metrics.get("token_calibration", {}),
     )
 
 
 # ----------------------------------------------------------------------
-# Conversations
+# Streaming chat (resumable SSE)
 # ----------------------------------------------------------------------
+def _sse(seq: int, event: str, data: dict[str, Any]) -> bytes:
+    return (
+        f"id: {seq}\nevent: {event}\ndata: {json.dumps(data, ensure_ascii=False, default=str)}\n\n"
+    ).encode("utf-8")
+
+
+async def _append_stream_event(
+    run_id: UUID, seq: int, event: str, data: dict[str, Any]
+) -> None:
+    try:
+        async with app.state.pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO stream_events(run_id, seq, event, data)
+                   VALUES($1,$2,$3,$4::jsonb) ON CONFLICT (run_id, seq) DO NOTHING""",
+                run_id,
+                seq,
+                event,
+                json.dumps(data, ensure_ascii=False, default=str),
+            )
+            await conn.execute(
+                """UPDATE stream_runs SET last_seq=GREATEST(last_seq,$2),
+                       updated_at=NOW() WHERE id=$1""",
+                run_id,
+                seq,
+            )
+    except Exception:
+        logger.debug("Could not persist stream event", exc_info=True)
+
+
+async def _finish_stream_run(
+    run_id: UUID, status: str, *, answer: str = "", error: str | None = None
+) -> None:
+    try:
+        async with app.state.pool.acquire() as conn:
+            await conn.execute(
+                """UPDATE stream_runs
+                   SET status=$2, answer=CASE WHEN $3='' THEN answer ELSE $3 END,
+                       error=$4, updated_at=NOW()
+                   WHERE id=$1""",
+                run_id,
+                status,
+                answer,
+                error,
+            )
+    except Exception:
+        logger.debug("Could not finish stream run", exc_info=True)
+
+
+async def _replay_stream(run_id: UUID, last_event_id: int) -> AsyncIterator[bytes]:
+    """Replay stored events, then tail a still-running run."""
+    cursor = max(0, last_event_id)
+    idle_rounds = 0
+    while True:
+        async with app.state.pool.acquire() as conn:
+            rows = await conn.fetch(
+                """SELECT seq, event, data FROM stream_events
+                   WHERE run_id=$1 AND seq>$2 ORDER BY seq ASC LIMIT 200""",
+                run_id,
+                cursor,
+            )
+            status = await conn.fetchval(
+                "SELECT status FROM stream_runs WHERE id=$1", run_id
+            )
+        if not rows:
+            if status in {None, "completed", "stopped", "error"}:
+                return
+            idle_rounds += 1
+            if idle_rounds > 240:
+                return
+            await asyncio.sleep(0.5)
+            continue
+        idle_rounds = 0
+        for row in rows:
+            cursor = int(row["seq"])
+            payload = row["data"]
+            if isinstance(payload, str):
+                try:
+                    payload = json.loads(payload)
+                except json.JSONDecodeError:
+                    payload = {"type": "message", "data": payload}
+            yield _sse(cursor, str(row["event"]), payload or {})
+
+
+@app.post("/chat/stream")
+async def chat_stream(
+    payload: ChatRequest,
+    http_request: Request,
+    last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
+    _: None = Auth,
+):
+    run_id = payload.run_id or uuid4()
+    if last_event_id:
+        try:
+            cursor = int(last_event_id)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Last-Event-ID must be an integer")
+        return StreamingResponse(
+            _replay_stream(run_id, cursor),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    conversation_id = payload.conversation_id or uuid4()
+    user_id = settings.default_user_id
+    await app.state.conversations.ensure(
+        conversation_id, user_id, project_id=payload.project_id
+    )
+    user_message_id = await app.state.messages.insert(
+        conversation_id,
+        "user",
+        payload.message,
+        token_estimate=app.state.context_manager.tokens.count(payload.message),
+    )
+    search_mode = (payload.search_mode or settings.search_mode).lower()
+    if search_mode not in {"native", "custom", "auto"}:
+        raise HTTPException(status_code=422, detail="search_mode must be native, custom or auto")
+    thinking_mode = (
+        payload.thinking_mode
+        if payload.thinking_mode is not None
+        else settings.thinking_mode
+    )
+    async with app.state.pool.acquire() as conn:
+        await conn.execute(
+            """INSERT INTO stream_runs(id, conversation_id, user_id, status, mode, request)
+               VALUES($1,$2,$3,'running',$4,$5::jsonb)""",
+            run_id,
+            conversation_id,
+            user_id,
+            search_mode,
+            json.dumps(payload.model_dump(mode="json"), ensure_ascii=False),
+        )
+    return StreamingResponse(
+        _run_custom_stream(
+            payload,
+            run_id,
+            conversation_id,
+            user_message_id,
+            thinking_mode,
+            search_mode,
+        ),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "X-Conversation-Id": str(conversation_id),
+            "X-Run-Id": str(run_id),
+        },
+    )
+
+
+async def _run_custom_stream(
+    payload: ChatRequest,
+    run_id: UUID,
+    conversation_id: UUID,
+    user_message_id: int,
+    thinking_mode: bool,
+    search_mode: str,
+) -> AsyncIterator[bytes]:
+    seq = 0
+    answer = ""
+    thinking = ""
+    assistant_id: int | None = None
+    status = "error"
+    error_text: str | None = None
+    final_metrics: dict[str, Any] = {}
+    cancelled = False
+    try:
+        state = {
+            "user_id": settings.default_user_id,
+            "conversation_id": str(conversation_id),
+            "project_id": str(payload.project_id) if payload.project_id else None,
+            "user_input": payload.message,
+            "user_message_id": user_message_id,
+            "thinking_mode": thinking_mode,
+            "reasoning_effort": payload.reasoning_effort or settings.reasoning_effort,
+            "search_mode": search_mode,
+            "stream": True,
+            "run_id": str(run_id),
+        }
+        config = {"configurable": {"thread_id": str(conversation_id)}}
+        async for mode, chunk in app.state.graph.astream(
+            state, config=config, stream_mode=["custom", "values"]
+        ):
+            if mode == "custom" and isinstance(chunk, dict):
+                event_type = str(chunk.get("type") or "message")
+                if event_type == "delta":
+                    answer += str(chunk.get("text") or "")
+                elif event_type == "thinking":
+                    thinking += str(chunk.get("text") or "")
+                elif event_type == "error":
+                    error_text = str(chunk.get("message") or "stream error")
+                seq += 1
+                await _append_stream_event(run_id, seq, event_type, chunk)
+                yield _sse(seq, event_type, chunk)
+            elif mode == "values" and isinstance(chunk, dict):
+                if chunk.get("assistant_message_id"):
+                    assistant_id = int(chunk["assistant_message_id"])
+                if chunk.get("context_metrics"):
+                    final_metrics = chunk["context_metrics"]
+                if chunk.get("answer"):
+                    answer = str(chunk["answer"])
+        status = "completed" if not error_text else "error"
+    except asyncio.CancelledError:
+        status = "stopped"
+        cancelled = True
+    except Exception as exc:
+        error_text = f"{type(exc).__name__}: {exc}"
+        status = "error"
+        logger.exception("Custom streaming chat failed")
+        seq += 1
+        await _append_stream_event(
+            run_id, seq, "error", {"type": "error", "message": error_text}
+        )
+        yield _sse(seq, "error", {"type": "error", "message": error_text})
+    finally:
+        if assistant_id is None and (answer or thinking) and status != "completed":
+            try:
+                assistant_id = await app.state.messages.insert(
+                    conversation_id,
+                    "assistant",
+                    answer,
+                    token_estimate=app.state.context_manager.tokens.count(answer),
+                    metadata={
+                        "status": "stopped" if status == "stopped" else "error",
+                        "thinking": thinking,
+                        "run_id": str(run_id),
+                        "context": final_metrics,
+                    },
+                )
+            except Exception:
+                logger.warning("Could not persist partial stream", exc_info=True)
+        await _finish_stream_run(
+            run_id, status, answer=answer, error=error_text
+        )
+    if cancelled:
+        return
+    seq += 1
+    done = {
+        "type": "done",
+        "run_id": str(run_id),
+        "conversation_id": str(conversation_id),
+        "assistant_message_id": assistant_id,
+        "answer": answer,
+        "thinking": thinking,
+        "status": status,
+        "metrics": final_metrics,
+        "error": error_text,
+    }
+    try:
+        await _append_stream_event(run_id, seq, "done", done)
+    except Exception:
+        pass
+    yield _sse(seq, "done", done)
 @app.get("/conversations")
 async def list_conversations(
     limit: int = Query(50, ge=1, le=200),
@@ -398,6 +737,30 @@ async def list_summaries(conversation_id: UUID, _: None = Auth) -> dict[str, Any
     return {"results": rows}
 
 
+@app.post("/conversations/{conversation_id}/compress")
+async def compress_conversation(
+    conversation_id: UUID,
+    force: bool = Query(True),
+    dry_run: bool = Query(False),
+    _: None = Auth,
+) -> dict[str, Any]:
+    if await app.state.conversations.get(conversation_id, settings.default_user_id) is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    try:
+        return await app.state.context_manager.manual_compress(
+            conversation_id, force=force, dry_run=dry_run
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.get("/conversations/{conversation_id}/compression-report")
+async def compression_report(conversation_id: UUID, _: None = Auth) -> dict[str, Any]:
+    if await app.state.conversations.get(conversation_id, settings.default_user_id) is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return await app.state.context_manager.compression_report(conversation_id)
+
+
 @app.post("/conversations/{conversation_id}/resummarize")
 async def resummarize_conversation(conversation_id: UUID, _: None = Auth) -> dict[str, Any]:
     """Mark raw messages uncompacted so the next turn re-calibrates summaries."""
@@ -439,6 +802,7 @@ async def list_memories(
     kind: str | None = Query(None),
     project_id: UUID | None = Query(None),
     q: str | None = Query(None, max_length=200),
+    phase: str | None = Query(None),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
     include_expired: bool = Query(False),
@@ -450,6 +814,7 @@ async def list_memories(
         kind=kind,
         project_id=project_id,
         query=q,
+        phase=phase,
         limit=limit,
         offset=offset,
         include_expired=include_expired,
@@ -468,17 +833,76 @@ async def search_memories(
     query: str = Query(min_length=1, max_length=1000),
     project_id: UUID | None = Query(None),
     kind: str | None = Query(None),
+    phase: str | None = Query(None),
+    since: str | None = Query(None),
+    until: str | None = Query(None),
     limit: int = Query(20, ge=1, le=50),
     _: None = Auth,
 ) -> dict[str, Any]:
+    def parse(value: str | None) -> datetime | None:
+        if not value:
+            return None
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=f"Invalid date: {value}") from exc
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
     results = await app.state.memory.search(
         settings.default_user_id,
         query,
         limit=limit,
         project_id=project_id,
         kinds=[kind] if kind else None,
+        phase=phase,
+        since=parse(since),
+        until=parse(until),
     )
     return {"results": results}
+
+
+@app.get("/memories/timeline")
+async def memory_timeline(
+    project_id: UUID | None = Query(None),
+    since: str | None = Query(None),
+    until: str | None = Query(None),
+    limit: int = Query(100, ge=1, le=500),
+    _: None = Auth,
+) -> dict[str, Any]:
+    def parse(value: str | None) -> datetime | None:
+        if not value:
+            return None
+        try:
+            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=f"Invalid date: {value}") from exc
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+    rows = await app.state.memory.timeline(
+        settings.default_user_id,
+        project_id=project_id,
+        since=parse(since),
+        until=parse(until),
+        limit=limit,
+    )
+    return {"results": rows, "count": len(rows)}
+
+
+@app.post("/memories/index/verify")
+async def verify_memory_index(_: None = Auth) -> dict[str, Any]:
+    return await app.state.memory.index_health(settings.default_user_id)
+
+
+@app.post("/memories/index/repair")
+async def repair_memory_index(
+    recreate: bool = Query(False), _: None = Auth
+) -> dict[str, Any]:
+    if recreate:
+        indexed = await app.state.memory.rebuild_index(recreate=True)
+        return {"reindexed": indexed, "recreated": True}
+    removed = await app.state.memory.delete_orphan_vectors(settings.default_user_id)
+    indexed = await app.state.memory.rebuild_index(recreate=False)
+    return {"orphans_removed": removed, "reindexed": indexed, "recreated": False}
 
 
 @app.get("/memories/export")
@@ -499,6 +923,12 @@ async def reindex_memories(payload: ReindexRequest, _: None = Auth) -> dict[str,
 async def expire_memories(_: None = Auth) -> dict[str, Any]:
     count = await app.state.memory.expire_due(settings.default_user_id)
     return {"archived": count}
+
+
+@app.get("/memories/{memory_id}/versions")
+async def memory_versions(memory_id: UUID, _: None = Auth) -> dict[str, Any]:
+    rows = await app.state.memory.version_history(settings.default_user_id, memory_id)
+    return {"results": rows, "count": len(rows)}
 
 
 @app.get("/memories/{memory_id}")
@@ -578,3 +1008,14 @@ async def get_project(project_id: UUID, _: None = Auth) -> dict[str, Any]:
     events = await app.state.projects.events(project_id, limit=50)
     state = await app.state.projects.latest_state(settings.default_user_id, project_id)
     return {"project": project, "current_state": state, "events": events}
+
+
+# ----------------------------------------------------------------------
+# Built chat-demo (optional). API routes are registered above, so the static
+# mount only handles unmatched paths.
+# ----------------------------------------------------------------------
+from pathlib import Path  # noqa: E402
+
+_frontend_dist = Path(__file__).resolve().parent.parent / "frontend" / "dist"
+if _frontend_dist.is_dir():
+    app.mount("/", StaticFiles(directory=str(_frontend_dist), html=True), name="frontend")

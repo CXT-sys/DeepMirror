@@ -55,8 +55,8 @@ YAML 解析 docker-compose.yml / searxng settings.yml → 通过
   messages(user+assistant) 写入；model_usage 记录 3 次调用（planning/answer/extraction）
 ```
 
-**未验证**：`docker compose config` / `docker compose up`（无 Docker）；真实 Qdrant 服务端连接；
-DeepSeek 官方 API（无 Key）；FastEmbed 模型真实下载（测试注入 Fake）。
+**P0 当时未验证**：`docker compose config` / `docker compose up`（无 Docker）；真实 Qdrant 服务端连接；
+DeepSeek 官方 API（当时无 Key，P4 已实测）；FastEmbed 模型真实下载（后续改为云端 Embedding）。
 
 ---
 
@@ -171,21 +171,76 @@ pytest tests/test_search.py -q → 8 passed
 
 ---
 
+## P4 —— 官方 chat-demo / 多协议 / 记忆与压缩 v2（2026-11）
+
+### 修改/新增文件
+
+- 新增：`app/official_chat.py`、`app/security.py`、`app/model_profile.py`、
+  `sql/004_official_chat.sql`、`tests/test_official_chat.py`、`frontend/`（官方 chat-demo fork）。
+- 修改：`app/llm.py`（Messages/Responses/Chat/Stream/Files/ASR/TTS/OCR）、
+  `app/graph.py`（thinking/search_mode/SSE/usage/原生来源）、`app/main.py`（路由、CORS、
+  压缩/时间线/索引 API、静态前端）、`app/memory.py`（来源/版本/质量/时间线/Reranker/一致性）、
+  `app/context_manager.py`（工具结果压缩、turn 边界分块、compression_runs、多模态预算）、
+  `app/embeddings.py`（云端 Embedding + BGE Reranker）、`app/tokenizer.py`（校准/多模态）、
+  `app/summarizer.py`（actual/estimated tokens）、`app/repositories.py`（版本/压缩 run/客户端消息）、
+  `app/config.py`、`.env.example`、`Dockerfile`、`requirements.txt`。
+
+### 核心设计
+
+1. 浏览器只持应用令牌；`/anthropic/v1/*` 由后端注入 DeepSeek Key，流式字节原样透传。
+2. `MessageStreamAccumulator` 保留 thinking/signature/server tool/citations；结束时写
+   `messages` 镜像、`search_sources`、`model_usage`，并异步抽取长期记忆。
+3. `X-Search-Mode: native|custom`；custom 移除原生工具并注入 SearXNG 证据，避免双搜索。
+4. UI 历史以 `conversations.metadata.client_state` 为权威，`messages.client_id` 幂等镜像；
+   IndexedDB 只做缓存，首次空库时导入本地缓存。
+5. 记忆抽取加载摘要/最近消息/项目阶段；`source_quote` 精确解析到 `source_message_ids/
+   source_roles/source_quotes`；`memory_item_versions` 版本化；`BGEAPIReranker` 重排；
+   质量评分；`/memories/index/verify|repair` 一致性检查。
+6. 压缩按完整轮次分块、工具结果单独截断、`compression_runs` 幂等/恢复、手工压缩与报告；
+   原文永不删除。
+7. `/chat/stream` 可恢复 SSE：`stream_runs`/`stream_events` + `Last-Event-ID` 重放；
+   客户端断开时落库 `stopped`。
+8. 启动时读 `/models` 自动设置上下文窗口；`TokenCounter.observe()` 用真实 usage 校准估算。
+
+### 检查与结果
+
+```text
+python -m compileall -q app tests → 通过
+pytest -q                         → 72 passed
+pnpm type / pnpm build (frontend) → 通过
+真实 DeepSeek deepseek-flash:
+  - 普通/流式/Thinking          → 成功
+  - 原生搜索（13 来源/12 引用） → 成功
+  - Files 上传/删除             → 成功
+  - TTS → WAV → ASR            → 成功回转写
+  - PNG OCR                    → 成功识别
+真实 SiliconFlow:
+  - BAAI/bge-m3 1024 维         → 成功
+  - BAAI/bge-reranker-v2-m3     → 成功返回分数
+```
+
+**未验证**：真实 Qdrant 服务端、真实 SearXNG/公网抓取、Docker Compose 实际构建启动、
+FastEmbed 本地回退下载（已改为 opt-in，默认不下载）。
+
+---
+
 ## 最终全量检查
 
 ```text
 python -m compileall -q app scripts tests → 通过
-pytest -q                                 → 58 passed in 14.63s
+pytest -q                                 → 72 passed
+frontend pnpm type / pnpm build            → 通过
 ```
 
 尚未执行（环境限制）：`docker compose config`、`docker compose up`、真实 Qdrant 服务端、
-真实 SearXNG、DeepSeek 官方 API、FastEmbed 模型下载。
+真实 SearXNG、真实 OCR、Docker 镜像构建。
 
 ## 兼容性结论
 
-- `sql/001_init.sql` 未修改；002/003 仅新增列/表/索引，旧数据不删除、不重建。
+- `sql/001_init.sql` 未修改；002/003/004 仅新增列/表/索引，旧数据不删除、不重建。
 - 公开类名/方法保留：`ContextManager.build_context`、`MemoryManager.extract_and_store/search/delete_memory`、
   `DeepSeekClient.complete/complete_json`、`build_graph(...)` 旧参数顺序不变（新增可选参数）。
 - API 旧响应字段保留（`conversation_id`、`answer`、`memories_saved`、`search_sources`、
   `estimated_context_tokens`、`input_budget`），新增字段为可选扩展。
 - 旧 `.env` 变量继续生效（`MODEL_CONTEXT_TOKENS`、`CONTEXT_SOFT_LIMIT_RATIO`、`RECENT_MESSAGE_COUNT` 等）。
+- 旧 `FastEmbedder` 类保留，但默认 Embedding 改为云端；需显式 `EMBEDDING_PROVIDER=local` 才本地加载。

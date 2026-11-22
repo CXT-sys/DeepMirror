@@ -1,3 +1,12 @@
+FROM node:22-slim AS frontend-build
+
+WORKDIR /frontend
+RUN npm install -g pnpm@9.15.0
+COPY frontend/package.json frontend/pnpm-lock.yaml ./
+RUN pnpm install --frozen-lockfile
+COPY frontend/ ./
+RUN pnpm build
+
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -17,6 +26,7 @@ RUN pip install --upgrade pip && pip install -r requirements.txt
 COPY app ./app
 COPY sql ./sql
 COPY scripts ./scripts
+COPY --from=frontend-build /frontend/dist ./frontend/dist
 RUN chmod +x /app/scripts/*.sh 2>/dev/null || true
 RUN mkdir -p /app/models && useradd --create-home --uid 10001 appuser \
     && chown -R appuser:appuser /app

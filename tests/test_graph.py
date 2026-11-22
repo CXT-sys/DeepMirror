@@ -185,7 +185,7 @@ async def test_graph_memory_extraction_and_update(pool, qdrant, saver) -> None:
     async with pool.acquire() as conn:
         row = await conn.fetchrow("SELECT * FROM memory_items")
     assert row["kind"] == "fact"
-    assert set(row["source_message_ids"]) == {message_id, result["assistant_message_id"]}
+    assert set(row["source_message_ids"]) == {message_id}
     vector = await memory.qdrant.retrieve(memory.collection, ids=[str(row["id"])])
     assert vector
 

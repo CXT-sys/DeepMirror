@@ -63,6 +63,7 @@ class FakeLLM:
         purpose: str = "chat",
         conversation_id: UUID | None = None,
         temperature: float | None = None,
+        **_: Any,
     ) -> str:
         self.calls.append(
             {
@@ -143,6 +144,48 @@ class FakeLLM:
             return fallback or {}
         return parsed if isinstance(parsed, dict) else (fallback or {})
 
+    async def complete_with_usage(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        max_tokens: int | None = None,
+        json_mode: bool = False,
+        purpose: str = "chat",
+        conversation_id: UUID | None = None,
+        temperature: float | None = None,
+        estimated_input_tokens: int | None = None,
+        **_: Any,
+    ):
+        from types import SimpleNamespace
+
+        text = await self.complete(
+            messages,
+            max_tokens=max_tokens,
+            json_mode=json_mode,
+            purpose=purpose,
+            conversation_id=conversation_id,
+            temperature=temperature,
+        )
+        usage = SimpleNamespace(
+            model=self.model,
+            purpose=purpose,
+            prompt_tokens=max(1, int(estimated_input_tokens or 10)),
+            completion_tokens=max(1, len(text) // 3),
+            total_tokens=max(2, int(estimated_input_tokens or 10) + len(text) // 3),
+            latency_ms=1,
+            estimated_input_tokens=estimated_input_tokens,
+            cached_input_tokens=0,
+        )
+        return SimpleNamespace(
+            text=text,
+            usage=usage,
+            raw=None,
+            blocks=[{"type": "text", "text": text}],
+            thinking="",
+            stop_reason="end_turn",
+            title=None,
+        )
+
     async def close(self) -> None:
         return None
 
@@ -155,6 +198,25 @@ class FakeWebSearch:
     async def search(self, queries: Sequence[str], **_: Any) -> list[dict[str, Any]]:
         self.queries.append(list(queries))
         return [dict(item) for item in self.results]
+
+    async def close(self) -> None:
+        return None
+
+
+class FakeReranker:
+    """Deterministic reranker: ``order`` maps document index -> score."""
+
+    def __init__(self, scores: dict[int, float] | None = None) -> None:
+        self.scores = scores or {}
+        self.calls: list[tuple[str, list[str]]] = []
+
+    async def rerank(
+        self, query: str, documents: Sequence[str], *, top_n: int | None = None
+    ) -> list[tuple[int, float]] | None:
+        self.calls.append((query, list(documents)))
+        if not self.scores:
+            return None
+        return sorted(self.scores.items(), key=lambda item: item[1], reverse=True)
 
     async def close(self) -> None:
         return None

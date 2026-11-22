@@ -16,7 +16,7 @@ async def test_migrations_apply_once_and_are_idempotent(pool) -> None:
     async with pool.acquire() as conn:
         rows = await conn.fetch("SELECT version, name FROM schema_migrations ORDER BY version")
     versions = [row["version"] for row in rows]
-    assert versions == [1, 2, 3]
+    assert versions == [1, 2, 3, 4]
 
 
 @pytest.mark.asyncio
